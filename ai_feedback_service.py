@@ -244,6 +244,71 @@ def transcribe_audio_cloud(audio_bytes: bytes, filename: str = "feedback.webm", 
     raise ValueError("Speech-to-text not available. Add GROQ_API_KEY (free at console.groq.com) or deploy 'whisper' model in Microsoft Foundry.")
 
 
+def _parse_llm_json(raw_content: str) -> dict:
+    """Safely extracts a JSON object from LLM output, stripping think tags and markdown fences."""
+    if not raw_content or not str(raw_content).strip():
+        raise ValueError("LLM returned empty response")
+    text = str(raw_content).strip()
+    # Strip <think>...</think> blocks if present
+    import re
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    # Strip markdown code fences
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    # Extract outermost {...} object
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidate = text[start:end + 1]
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("LLM response did not contain valid JSON object")
+
+
+def _fallback_structure_transcript(transcript: str, schema: dict) -> dict:
+    """Deterministic fallback splitter if cloud LLM structuring returns empty/invalid output."""
+    import re
+    clean = (transcript or "").strip()
+    fields = list(schema["fields"].keys())
+    result = {k: "" for k in fields}
+    if "rating" in result:
+        result["rating"] = 4
+
+    # Try splitting by common spoken section cues
+    lower = clean.lower()
+    if "challenges" in result and "nextSteps" in result:
+        m_chal = re.search(r"\b(challenges?\s+faced|difficulties|challenges?)\b", lower)
+        m_next = re.search(r"\b(next\s+steps?|moving\s+forward)\b", lower)
+        m_extra = re.search(r"\b(additional\s+notes?|extra\s+notes?|anything\s+else)\b", lower)
+        cuts = []
+        if m_chal:
+            cuts.append((m_chal.start(), "challenges"))
+        if m_next:
+            cuts.append((m_next.start(), "nextSteps"))
+        if m_extra:
+            cuts.append((m_extra.start(), "extra"))
+        cuts.sort(key=lambda x: x[0])
+        if cuts:
+            primary_key = "text" if "text" in result else fields[0]
+            result[primary_key] = clean[:cuts[0][0]].strip()
+            for idx, (pos, key) in enumerate(cuts):
+                end_pos = cuts[idx + 1][0] if idx + 1 < len(cuts) else len(clean)
+                result[key] = clean[pos:end_pos].strip()
+            return result
+
+    primary_key = "text" if "text" in result else ("feedback" if "feedback" in result else fields[0])
+    result[primary_key] = clean
+    return result
+
+
 def structure_feedback_cloud(transcript: str, form_type: str = "generic", task_title: str = "", task_description: str = "") -> dict:
     """
     Structures the transcript into form fields using Groq Qwen / Llama or Azure OpenAI / Foundry.
@@ -328,7 +393,7 @@ Extract and format into valid JSON with these keys:
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
-            "max_tokens": 500
+            "max_tokens": 2000
         }
 
         req = urllib.request.Request(
@@ -343,9 +408,9 @@ Extract and format into valid JSON with these keys:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                content = data["choices"][0]["message"]["content"]
+                content = data["choices"][0]["message"].get("content") or ""
                 tokens = data.get("usage", {})
-                res_json = json.loads(content)
+                res_json = _parse_llm_json(content)
         except urllib.error.HTTPError as err:
             err_msg = err.read().decode(errors="ignore")
             # If Qwen model name is unavailable in Groq, retry with llama-3.3-70b-versatile
@@ -362,9 +427,9 @@ Extract and format into valid JSON with these keys:
                 )
                 with urllib.request.urlopen(req2, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    content = data["choices"][0]["message"]["content"]
+                    content = data["choices"][0]["message"].get("content") or ""
                     tokens = data.get("usage", {})
-                    res_json = json.loads(content)
+                    res_json = _parse_llm_json(content)
             else:
                 logger.error(f"Groq Chat HTTP error {err.code}: {err_msg}")
                 raise RuntimeError(f"Groq structuring error ({err.code}): {err_msg[:200]}")
@@ -408,29 +473,49 @@ Extract and format into valid JSON with these keys:
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
-            "max_tokens": 500
+            "max_tokens": 2000
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "api-key": azure_key,
-                "Authorization": f"Bearer {azure_key}",
-                "Content-Type": "application/json",
-                "User-Agent": "WES-Mentorship-CloudAudio/1.0"
-            }
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            res_json = json.loads(content)
-            cleaned = {k: str(res_json.get(k, "")).strip() for k in schema["fields"].keys()}
-            if "rating" in cleaned:
-                try:
-                    cleaned["rating"] = int(res_json.get("rating", 4))
-                except Exception:
-                    cleaned["rating"] = 4
-            return cleaned
+        headers = {
+            "api-key": azure_key,
+            "Authorization": f"Bearer {azure_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "WES-Mentorship-CloudAudio/1.0"
+        }
+
+        res_json = None
+        last_err = None
+        for attempt_payload in (
+            payload,
+            {k: v for k, v in payload.items() if k != "response_format"},
+        ):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(attempt_payload).encode("utf-8"),
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    data = _parse_llm_json(raw_body)
+                    choices = data.get("choices") or []
+                    content = (choices[0].get("message") or {}).get("content") if choices else ""
+                    res_json = _parse_llm_json(content or "")
+                    break
+            except Exception as exc:
+                last_err = exc
+                logger.warning(f"Azure structuring attempt failed: {exc}")
+
+        if res_json is None:
+            logger.error(f"Azure structuring exhausted retries ({last_err}); using transcript splitter fallback.")
+            return _fallback_structure_transcript(transcript, schema)
+
+        cleaned = {k: str(res_json.get(k, "")).strip() for k in schema["fields"].keys()}
+        if "rating" in cleaned:
+            try:
+                cleaned["rating"] = max(1, min(5, int(res_json.get("rating", 4))))
+            except Exception:
+                cleaned["rating"] = 4
+        return cleaned
 
     # Fallback to legacy Claude in ai_service.py if available
     if ANTHROPIC_API_KEY:
