@@ -84,6 +84,74 @@
         body.innerHTML = html;
     }
 
+    // ---- Inline play buttons: a small play button right beside each persona's written feedback.
+    // Anchors = the elements the feedback viewers print each persona's text into.
+    var VOICE_ANCHORS = {
+        'mentee-display-feedback': 'mentee',
+        'mentee-server-text': 'mentee',
+        'mentor-display-feedback': 'mentor',
+        'institute-display-text': 'institution'
+    };
+    var PLAY_SVG = '<svg viewBox="0 0 20 20" class="w-3.5 h-3.5" fill="currentColor"><path d="M6 4l10 6-10 6z"/></svg>';
+    var PAUSE_SVG = '<svg viewBox="0 0 20 20" class="w-3.5 h-3.5" fill="currentColor"><path d="M5 4h3.5v12H5zM11.5 4H15v12h-3.5z"/></svg>';
+    var nowPlaying = null;
+
+    function stopPlaying() {
+        if (nowPlaying) {
+            try { nowPlaying.audio.pause(); } catch (e) {}
+            nowPlaying.btn.innerHTML = PLAY_SVG;
+            nowPlaying.btn.setAttribute('aria-label', nowPlaying.btn.getAttribute('data-label'));
+            nowPlaying = null;
+        }
+    }
+
+    function togglePlay(btn, url) {
+        if (nowPlaying && nowPlaying.btn === btn) { stopPlaying(); return; }
+        stopPlaying();
+        var audio = new Audio(url);
+        nowPlaying = { audio: audio, btn: btn };
+        btn.innerHTML = PAUSE_SVG;
+        btn.setAttribute('aria-label', 'Pause');
+        audio.addEventListener('ended', function () { if (nowPlaying && nowPlaying.audio === audio) stopPlaying(); });
+        audio.addEventListener('error', function () {
+            if (nowPlaying && nowPlaying.audio === audio) stopPlaying();
+            btn.title = 'Could not play this recording';
+        });
+        audio.play().catch(function () { if (nowPlaying && nowPlaying.audio === audio) stopPlaying(); });
+    }
+
+    function renderInline(atts) {
+        stopPlaying();
+        document.querySelectorAll('[data-ra-inline]').forEach(function (n) { n.remove(); });
+        Object.keys(VOICE_ANCHORS).forEach(function (id) {
+            var anchor = document.getElementById(id);
+            if (!anchor) return;
+            var clips = (atts || []).filter(function (a) { return a.is_audio && a.role === VOICE_ANCHORS[id]; });
+            if (!clips.length) return;
+            var wrap = document.createElement('div');
+            wrap.setAttribute('data-ra-inline', '1');
+            wrap.className = 'flex flex-wrap items-center gap-2 mt-2';
+            clips.forEach(function (a) {
+                var isRating = /_rating_/.test(a.file_name || '');
+                var label = 'Play voice feedback' + (clips.length > 1 ? (isRating ? ' (rating)' : ' (reflection)') : '');
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.setAttribute('data-label', label);
+                b.setAttribute('aria-label', label);
+                b.title = label + (a.date ? ' · ' + fmt(a.date) : '');
+                b.className = 'inline-flex items-center justify-center w-7 h-7 rounded-full bg-violet-600 text-white hover:bg-violet-700 shadow-sm shrink-0';
+                b.innerHTML = PLAY_SVG;
+                b.addEventListener('click', function () { togglePlay(b, a.url); });
+                wrap.appendChild(b);
+                var t = document.createElement('span');
+                t.className = 'text-[11px] text-slate-500';
+                t.textContent = (clips.length > 1 ? (isRating ? 'Rating · ' : 'Reflection · ') : 'Voice feedback · ') + fmt(a.date);
+                wrap.appendChild(t);
+            });
+            anchor.insertAdjacentElement('afterend', wrap);
+        });
+    }
+
     var RA = window.RA = {
         refresh: function () {
             var t = currentTask();
@@ -93,7 +161,7 @@
             return fetch('/reflection_attachments/' + encodeURIComponent(t.type) + '/' + encodeURIComponent(t.id), { credentials: 'same-origin' })
                 .then(function (r) { return r.json(); })
                 .then(function (res) {
-                    if (res && res.success) render(res);
+                    if (res && res.success) { render(res); renderInline(res.attachments); }
                     else body.innerHTML = '<p class="text-sm text-slate-400">Attachments are not available for this task.</p>';
                 })
                 .catch(function () { body.innerHTML = '<p class="text-sm text-slate-400">Could not load attachments.</p>'; });
