@@ -1618,6 +1618,7 @@
         if (hasFile) {
             RA.uploadFrom(raInput, currentTaskType, currentTaskId, 'mentee-feedback-status');
         }
+        RA.uploadVoice('vf-mentee', currentTaskType, currentTaskId);
         closeMenteeFeedbackModal();
     }
 

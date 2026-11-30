@@ -43,11 +43,24 @@
 
         var atts = res.attachments || [];
         if (!atts.length) {
-            html += '<p class="text-sm text-slate-500">No photos or PDFs have been attached to this task yet.</p>';
+            html += '<p class="text-sm text-slate-500">No photos, PDFs or voice recordings have been attached to this task yet.</p>';
         } else {
             html += '<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">';
             atts.forEach(function (a) {
                 var rs = ROLE_STYLE[a.role] || [a.role, 'bg-slate-100 text-slate-600'];
+                if (a.is_audio) {
+                    html += '<div class="p-2.5 rounded-xl border border-violet-200 bg-violet-50/60 sm:col-span-2">' +
+                        '<div class="flex items-center justify-between gap-2 mb-2">' +
+                        '<span class="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ' + rs[1] + '">' + esc(rs[0]) + ' &middot; voice feedback</span>' +
+                        '<span class="text-[11px] text-slate-400">' + esc(fmt(a.date)) + '</span></div>' +
+                        '<audio controls preload="none" class="w-full" src="' + esc(a.url) + '"></audio>' +
+                        '<div class="flex items-center gap-3 mt-1.5 text-xs">' +
+                        '<span class="text-slate-500 truncate">' + esc(a.uploader) + (a.size ? ' &middot; ' + Math.max(1, Math.round(a.size / 1024)) + ' KB' : '') + '</span>' +
+                        '<a class="text-blue-600 hover:underline font-medium ml-auto" href="' + esc(a.url) + '" download="' + esc(a.file_name) + '">Download</a>' +
+                        (a.can_delete ? '<button type="button" class="text-red-500 hover:underline font-medium" onclick="RA.remove(' + a.id + ')">Delete</button>' : '') +
+                        '</div></div>';
+                    return;
+                }
                 var thumb = a.is_image
                     ? '<img src="' + esc(a.url) + '" alt="' + esc(a.file_name) + '" loading="lazy" class="w-full h-32 object-cover rounded-lg border border-slate-200 bg-white">'
                     : '<div class="w-full h-32 rounded-lg border border-slate-200 bg-white flex flex-col items-center justify-center text-red-500">' +
@@ -116,6 +129,27 @@
                     return true;
                 })
                 .catch(function () { say('Upload failed. Check your connection and try again.', 'text-red-600'); return false; });
+        },
+
+        // Stores the voice note recorded in block `boxId` (see ai_voice_feedback.html) with the
+        // feedback that was just saved. Call it only after the save succeeded. Resolves true/false,
+        // or null when there was no recording for this task.
+        uploadVoice: function (boxId, taskType, taskId) {
+            var k = window.AIVoice && window.AIVoice.peekAudio(boxId, taskType, taskId);
+            if (!k) return Promise.resolve(null);
+            var fd = new FormData();
+            fd.append('task_type', taskType);
+            fd.append('task_id', taskId);
+            fd.append('form_type', k.form);
+            fd.append('audio', k.blob, 'recording');
+            return fetch('/reflection_attachments/audio', { method: 'POST', body: fd, credentials: 'same-origin' })
+                .then(function (r) { return r.json(); })
+                .then(function (res) {
+                    if (res && res.success) { window.AIVoice.clearAudio(boxId); RA.refresh(); return true; }
+                    console.warn('Voice feedback was not stored:', res && res.message);
+                    return false;
+                })
+                .catch(function (err) { console.warn('Voice feedback upload failed', err); return false; });
         },
 
         remove: function (id) {

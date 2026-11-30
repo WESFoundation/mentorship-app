@@ -1704,6 +1704,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 
                 if (result.success) {
+                    RA.uploadVoice('vf-rating', currentTaskType, currentTaskId);
                     alert('Rating submitted successfully!');
                     closeRatingModal();
                     updateMentorTaskCardBadge(currentTaskId, currentTaskType, result.status || 'done');
@@ -2105,6 +2106,7 @@ function saveMentorFeedback() {
     if (hasFile) {
         RA.uploadFrom(raInput, currentTaskType, currentTaskId, 'mentor-feedback-status');
     }
+    RA.uploadVoice('vf-mentor', currentTaskType, currentTaskId);
     closeMentorFeedbackModal();
 }
 

@@ -2312,6 +2312,7 @@ async function saveInstituteReflection(e) {
     if (hasFile) {
         await RA.uploadFrom(raInput, taskType, actualTaskId, 'institute-reflection-status');
     }
+    await RA.uploadVoice('vf-institution', taskType, actualTaskId);
     btn.disabled = false;
     btn.textContent = 'Save Reflection';
     closeInstituteReflectionModal();

@@ -7032,6 +7032,20 @@ def delete_user(user_id):
             except Exception as coup_err:
                 app.logger.warning(f"delete_user: update mentor_coupons.{col}: {coup_err}")
 
+        # Voice notes / attached files live outside the database (Drive folder or instance disk).
+        # Remember where they are now; remove them once the account itself is really gone.
+        _erase_drive_ids, _erase_local = [], []
+        try:
+            for att_row in ReflectionAttachment.query.filter_by(uploader_id=user_id).all():
+                if att_row.storage == "drive" and att_row.drive_id:
+                    _erase_drive_ids.append(att_row.drive_id)
+                if att_row.local_path:
+                    _erase_local.append(os.path.basename(att_row.local_path))
+            # Do not rely on the database cascade (SQLite does not enforce it).
+            ReflectionAttachment.query.filter_by(uploader_id=user_id).delete(synchronize_session=False)
+        except Exception as att_err:
+            app.logger.warning(f"delete_user: could not list stored files: {att_err}")
+
         # Delete the user (real erasure: the record is gone, not hidden)
         db.session.expire_all()
         user_to_delete = db.session.get(User, user_id)
@@ -7039,6 +7053,14 @@ def delete_user(user_id):
             db.session.delete(user_to_delete)
         db.session.commit()
         app.logger.info(f"ADMIN_USER_ERASED admin_id={keeper} erased_user_id={user_id}")
+
+        for fid in _erase_drive_ids:
+            storage_service.delete_drive_file_by_id(fid)
+        for name in _erase_local:
+            try:
+                os.remove(os.path.join(app.instance_path, "reflection_uploads", name))
+            except OSError:
+                pass
 
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
             return jsonify({"success": True, "message": f"{user_name} has been deleted."})
@@ -13489,6 +13511,8 @@ def _attachment_to_dict(a, viewer_id):
         "uploader": a.uploader.name if a.uploader else "",
         "file_name": a.file_name,
         "is_image": ext in ("png", "jpg", "jpeg", "gif", "webp"),
+        "is_audio": (a.content_type or "").startswith("audio/"),
+        "size": a.size or 0,
         "url": url_for("reflection_attachment_file", attachment_id=a.id),
         "teams_url": a.web_url if a.storage == "teams" else None,
         "storage": a.storage,
@@ -13594,6 +13618,71 @@ def upload_reflection_attachment():
         return jsonify({"success": False, "message": "Upload failed. Please try again."}), 500
 
 
+VOICE_FEEDBACK_FORMS = {"mentee_reflection": "reflection", "mentor_reflection": "reflection",
+                        "mentor_rating": "rating", "institution_reflection": "reflection"}
+
+
+@app.route("/reflection_attachments/audio", methods=["POST"])
+def upload_voice_feedback():
+    """Keep the voice note behind a saved reflection/rating, compressed, in the speaker's own
+    Drive folder (profiles/<persona>/<id>/feedback_audio), so everyone allowed to see the
+    feedback can play it from the task page. Unlike a photo/PDF it does NOT count as the
+    written reflection - it is an addition to it."""
+    import audio_compress
+    vtype = str(session.get("user_type", ""))
+    role = _REFLECTION_ROLE_BY_TYPE.get(vtype)
+    if "email" not in session or not role:
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+    try:
+        user = User.query.filter_by(email=session["email"]).first()
+        task_type = request.form.get("task_type", "")
+        task_id = request.form.get("task_id", "")
+        kind = VOICE_FEEDBACK_FORMS.get(request.form.get("form_type", ""), "feedback")
+        file = request.files.get("audio")
+        if not user or task_type not in ("master", "personal") or not str(task_id).isdigit():
+            return jsonify({"success": False, "message": "Invalid task"}), 400
+        task_id = int(task_id)
+        task, _mentee = _reflection_task_access(user, vtype, task_type, task_id)
+        if not task:
+            return jsonify({"success": False, "message": "Task not found or access denied"}), 403
+        data = file.read(audio_compress.MAX_AUDIO_BYTES + 1) if file else b""
+        if not data:
+            return jsonify({"success": False, "message": "No recording received."}), 400
+        if len(data) > audio_compress.MAX_AUDIO_BYTES:
+            return jsonify({"success": False, "message": "Recording is too large (25 MB maximum)."}), 400
+        if not audio_compress.sniff_audio(data):
+            return jsonify({"success": False, "message": "That does not look like an audio recording."}), 400
+
+        original_size = len(data)
+        data, ctype, ext, compressed = audio_compress.compress_voice(data)
+        stamp_ = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        file_name = f"{role}_{kind}_{task_type}{task_id}_{stamp_}.{ext}"
+        folder = f"profiles/{role}/{user.id}/feedback_audio"
+
+        att = ReflectionAttachment(task_type=task_type, task_id=task_id, role=role, uploader_id=user.id,
+                                   file_name=file_name, content_type=ctype, size=len(data), storage="local")
+        drive_id = storage_service.upload_bytes_to_drive(data, file_name, ctype, folder)
+        if drive_id:
+            att.storage, att.drive_id = "drive", drive_id
+        else:   # Drive not configured / unreachable: keep it on the instance disk so it is not lost
+            local_dir = os.path.join(app.instance_path, "reflection_uploads")
+            os.makedirs(local_dir, exist_ok=True)
+            att.local_path = file_name
+            with open(os.path.join(local_dir, file_name), "wb") as fh:
+                fh.write(data)
+        db.session.add(att)
+        db.session.commit()
+        app.logger.info(f"Voice feedback saved: {file_name} {original_size}->{len(data)} bytes "
+                        f"compressed={compressed} storage={att.storage}")
+        return jsonify({"success": True, "attachment": _attachment_to_dict(att, user.id),
+                        "stored_in": att.storage, "compressed": compressed,
+                        "original_size": original_size, "stored_size": len(data)})
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"upload_voice_feedback failed: {e}")
+        return jsonify({"success": False, "message": "Could not save the recording."}), 500
+
+
 @app.route("/reflection_attachments/<task_type>/<int:task_id>")
 def list_reflection_attachments(task_type, task_id):
     """Everything the other personas can see about a task's reflections: the
@@ -13647,6 +13736,8 @@ def reflection_attachment_file(attachment_id):
     if att.storage == "teams":
         got = _teams_share.download(get_ms_graph_token(), att.drive_id, att.item_id)
         body = got[0] if got else None
+    elif att.storage == "drive":
+        body = storage_service.download_drive_file_bytes(att.drive_id)
     elif att.local_path:
         path = os.path.join(app.instance_path, "reflection_uploads", os.path.basename(att.local_path))
         if os.path.isfile(path):
@@ -13654,6 +13745,15 @@ def reflection_attachment_file(attachment_id):
                 body = fh.read()
     if body is None:
         return abort(404)
+    if (att.content_type or "").startswith("audio/"):
+        # send_file honours Range requests, which the browser's audio player needs to seek.
+        import io as _io
+        from flask import send_file
+        resp = send_file(_io.BytesIO(body), mimetype=att.content_type, conditional=True,
+                         download_name=att.file_name, max_age=300)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "private, max-age=300"
+        return resp
     resp = _FlaskResponse(body, mimetype=att.content_type or "application/octet-stream")
     resp.headers["Content-Disposition"] = f'inline; filename="{att.file_name}"'
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -13670,6 +13770,8 @@ def delete_reflection_attachment(attachment_id):
     if not viewer or not att or att.uploader_id != viewer.id:
         return jsonify({"success": False, "message": "Not found or not yours to delete"}), 404
     try:
+        if att.storage == "drive" and att.drive_id:
+            storage_service.delete_drive_file_by_id(att.drive_id)
         if att.local_path:
             path = os.path.join(app.instance_path, "reflection_uploads", os.path.basename(att.local_path))
             if os.path.isfile(path):

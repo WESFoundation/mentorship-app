@@ -71,6 +71,12 @@
 (function () {
     if (window.AIVoice) { window.AIVoice.scan(); return; }
     var MAX_SECONDS = 600;
+    // The recording behind each block, remembered with the task it was made for so it can be
+    // stored with the saved feedback (see RA.uploadVoice) and never attached to a different task.
+    var kept = {};
+    function currentTask() {
+        try { return typeof window.RA_getTask === 'function' ? window.RA_getTask() : null; } catch (e) { return null; }
+    }
 
     function setup(box) {
         if (box.dataset.ready) return;
@@ -93,6 +99,11 @@
         try { map = JSON.parse(box.dataset.map || '{}'); } catch (e) {}
         var rec = null, chunks = [], stream = null, tick = null, started = 0;
         var lastAudioBlob = null;
+        function keep(blob) {
+            lastAudioBlob = blob;
+            var t = currentTask();
+            kept[box.id] = { blob: blob, type: t ? String(t.type) : '', id: t ? String(t.id) : '', form: box.dataset.form };
+        }
 
         function say(msg, cls) {
             status.textContent = msg;
@@ -141,7 +152,7 @@
             fileInput.addEventListener('change', function () {
                 var f = fileInput.files && fileInput.files[0];
                 if (!f) return;
-                lastAudioBlob = f;
+                keep(f);
                 if (downloadBtn) { downloadBtn.disabled = false; downloadBtn.classList.remove('text-slate-400'); downloadBtn.classList.add('text-slate-700'); }
                 if (retryBtn) { retryBtn.disabled = false; retryBtn.classList.remove('text-slate-400'); retryBtn.classList.add('text-slate-700'); }
                 sendAudioForTranscription(f);
@@ -418,7 +429,7 @@
                         say('The recording was empty.', 'text-amber-600');
                         return;
                     }
-                    lastAudioBlob = blob;
+                    keep(blob);
                     if (downloadBtn) { downloadBtn.disabled = false; downloadBtn.classList.remove('text-slate-400'); downloadBtn.classList.add('text-slate-700'); }
                     if (retryBtn) { retryBtn.disabled = false; retryBtn.classList.remove('text-slate-400'); retryBtn.classList.add('text-slate-700'); }
                     sendAudioForTranscription(blob);
@@ -449,7 +460,14 @@
     }
 
     window.AIVoice = {
-        scan: function () { document.querySelectorAll('[data-form][data-map]').forEach(setup); }
+        scan: function () { document.querySelectorAll('[data-form][data-map]').forEach(setup); },
+        // The recording for this block, only if it was made for this very task; else null.
+        peekAudio: function (boxId, taskType, taskId) {
+            var k = kept[boxId];
+            if (!k || k.type !== String(taskType) || k.id !== String(taskId)) return null;
+            return k;
+        },
+        clearAudio: function (boxId) { delete kept[boxId]; }
     };
     document.addEventListener('DOMContentLoaded', window.AIVoice.scan);
     if (document.readyState !== 'loading') window.AIVoice.scan();

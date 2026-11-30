@@ -626,3 +626,70 @@ def delete_file(file_identifier):
             logger.info("Deleted local file: %s", target_path)
     except Exception as e:
         logger.warning("Could not delete local file: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# Private per-persona files (voice feedback). Unlike upload_to_drive() these are
+# NOT shared by public link: they are read back through the app, which checks
+# who is allowed to hear them.
+# ---------------------------------------------------------------------------
+def upload_bytes_to_drive(data, file_name, content_type, folder_path):
+    """Store ``data`` under WES LUX Uploads / ``folder_path`` in Drive and return the Drive file id.
+
+    ``folder_path`` is used exactly as given (e.g. 'profiles/mentor/12/feedback_audio').
+    Returns None when Drive is not configured or the upload fails, so the caller can fall back.
+    """
+    service = get_drive_service()
+    if not service or not data:
+        return None
+    root_folder_id = get_drive_root_folder_id(service)
+    if not root_folder_id:
+        return None
+    try:
+        from googleapiclient.http import MediaIoBaseUpload
+        target = get_or_create_path(service, root_folder_id, folder_path)
+        media = MediaIoBaseUpload(io.BytesIO(data), mimetype=content_type, resumable=False)
+        created = service.files().create(
+            body={"name": file_name, "parents": [target]},
+            media_body=media, fields="id", supportsAllDrives=True,
+        ).execute()
+        file_id = created.get("id")
+        logger.info("Stored %s (%d bytes) in Drive folder %s (file id %s)", file_name, len(data), folder_path, file_id)
+        return file_id
+    except Exception as err:
+        logger.error("Private Drive upload failed for %s: %s", file_name, err)
+        return None
+
+
+def download_drive_file_bytes(file_id):
+    """Bytes of a Drive file by id, or None."""
+    service = get_drive_service()
+    if not service or not file_id:
+        return None
+    try:
+        from googleapiclient.http import MediaIoBaseDownload
+        buf = io.BytesIO()
+        downloader = MediaIoBaseDownload(buf, service.files().get_media(fileId=file_id, supportsAllDrives=True))
+        done = False
+        while not done:
+            _status, done = downloader.next_chunk()
+        return buf.getvalue()
+    except Exception as err:
+        logger.warning("Could not download Drive file %s: %s", file_id, err)
+        return None
+
+
+def delete_drive_file_by_id(file_id):
+    """Delete (or, failing that, trash) a Drive file by id. True if it is gone."""
+    service = get_drive_service()
+    if not service or not file_id:
+        return False
+    try:
+        try:
+            service.files().delete(fileId=file_id, supportsAllDrives=True).execute()
+        except Exception:
+            service.files().update(fileId=file_id, body={"trashed": True}, supportsAllDrives=True).execute()
+        return True
+    except Exception as err:
+        logger.warning("Could not delete Drive file %s: %s", file_id, err)
+        return False
