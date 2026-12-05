@@ -376,7 +376,15 @@
             Object.keys(map).forEach(function (field) {
                 var el = document.getElementById(map[field]);
                 var rawVal = fields[field];
-                if (!el || !rawVal) return;
+                if (!el || rawVal === null || rawVal === undefined) return;
+                if (field === 'rating' || field === 'mentor_rating' || el.type === 'hidden') {
+                    var num = parseInt(rawVal, 10);
+                    if (isNaN(num) || num < 1 || num > 5) return;
+                    el.value = String(num);
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    filled++;
+                    return;
+                }
                 var val = String(rawVal).trim();
                 if (!val) return;
                 var existing = (el.value || '').trim();
@@ -388,15 +396,6 @@
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 filled++;
             });
-
-            // If rating slider or field is present and returned
-            if (fields.rating && map['rating']) {
-                var rEl = document.getElementById(map['rating']);
-                if (rEl) {
-                    rEl.value = fields.rating;
-                    rEl.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-            }
 
             say(filled ? 'Done — ' + filled + ' field' + (filled > 1 ? 's' : '') + ' updated. Please review before saving.'
                        : 'Processed transcript, but could not map fields. Please check transcript.',
