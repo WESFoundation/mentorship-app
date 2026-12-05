@@ -916,11 +916,14 @@ async function initializePage() {
         console.warn("Error reading cached analytics:", e);
     }
 
-    // 2. Fetch tasks and populate filters immediately, then follow a "Feedback" link from the calendar (if any)
-    // A calendar "Feedback" link opens its task straight away (it fetches just that one task);
-    // the full list loads alongside instead of before it.
-    const deep = handleFeedbackDeepLink();
-    loadInstitutionTasks(true).then(() => deep).catch(() => {});
+    // 2. If opened from a Calendar "Feedback" deep link, prioritize that single task FIRST
+    // so the full institution list does not compete for bandwidth/DB connections.
+    const isFeedbackDeepLink = new URLSearchParams(window.location.search).get('feedback') === '1';
+    if (isFeedbackDeepLink) {
+        handleFeedbackDeepLink().finally(() => loadInstitutionTasks(true));
+    } else {
+        loadInstitutionTasks(true);
+    }
 }
 
 // Opened from a meeting's "Feedback" button: show that meeting's task and open the feedback (reflection) modal.
@@ -952,8 +955,10 @@ async function handleFeedbackDeepLink() {
         return;
     }
     if (!allTasks.some(t => String(t.id) === String(task.id))) allTasks = allTasks.concat([task]);
+    currentSelectedTask = task;
+    // Open the reflection modal immediately with prefill while task details hydrate in background
     viewTaskDetails(task.id, task.type);
-    try { await loadInstituteReflection(task.id); } catch (e) {}   // so the form opens pre-filled
+    try { await loadInstituteReflection(task.id); } catch (e) {}
     openInstituteReflectionModal();
 }
 

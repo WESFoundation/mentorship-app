@@ -792,10 +792,14 @@ else:
     print(f"🟢 Database Mode: Connected to SQLite ({app.config['SQLALCHEMY_DATABASE_URI']})")
 
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+_engine_opts = {
     "pool_pre_ping": True,
     "pool_recycle": 300,
 }
+if db_url:
+    _engine_opts["pool_size"] = 10
+    _engine_opts["max_overflow"] = 20
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = _engine_opts
 
 db = SQLAlchemy(app)
 migrate = Migrate(app, db)
@@ -3825,7 +3829,15 @@ def auto_migrate_schema():
                 ("idx_mentee_tasks_mentee_id", "mentee_tasks", "mentee_id"),
                 ("idx_mentee_tasks_mentor_id", "mentee_tasks", "mentor_id"),
                 ("idx_mentee_tasks_status", "mentee_tasks", "status"),
+                ("idx_personal_tasks_mentee_id", "personal_tasks", "mentee_id"),
+                ("idx_personal_tasks_mentor_id", "personal_tasks", "mentor_id"),
+                ("idx_personal_tasks_sgm_id", "personal_tasks", "sgm_meeting_id"),
+                ("idx_task_ratings_lookup", "task_ratings", "task_type, task_id, mentor_id"),
+                ("idx_mentor_refl_lookup", "mentor_reflections", "task_type, task_id, mentor_id"),
+                ("idx_mentee_fb_lookup", "mentee_feedbacks", "task_type, task_id, mentee_id"),
+                ("idx_inst_refl_lookup", "institution_reflections", "institution_id, task_type, task_id"),
                 ("idx_notifications_user_unread", "notifications", "user_id, is_read"),
+                ("idx_notifications_user_created", "notifications", "user_id, created_at"),
             ]
             for idx_name, t_name, cols in target_indexes:
                 try:
@@ -4145,6 +4157,34 @@ def inject_current_user():
     return dict(current_user=user)
 
 
+def _get_request_current_profile(user, user_type):
+    """Per-request cached lookup for the active user's role profile row."""
+    if not user or not user_type:
+        return None
+    cache = getattr(g, "_cached_role_profiles", None)
+    if cache is None:
+        cache = {}
+        g._cached_role_profiles = cache
+    key = (user.id, str(user_type))
+    if key in cache:
+        return cache[key]
+    ut = str(user_type)
+    raw = None
+    if ut == "1":
+        raw = getattr(user, "mentor_profile", None) or MentorProfile.query.filter_by(user_id=user.id).first()
+    elif ut == "2":
+        raw = getattr(user, "mentee_profile", None) or MenteeProfile.query.filter_by(user_id=user.id).first()
+    elif ut == "0":
+        raw = getattr(user, "supervisor_profile", None) or SupervisorProfile.query.filter_by(user_id=user.id).first()
+    elif ut == "3":
+        raw = getattr(user, "institution_profile", None) or Institution.query.filter_by(user_id=user.id).first()
+    elif ut == "4":
+        raw = SellerProfile.query.filter_by(user_id=user.id).first()
+    prof = raw[0] if isinstance(raw, (list, tuple)) and raw else (None if isinstance(raw, (list, tuple)) else raw)
+    cache[key] = prof
+    return prof
+
+
 # Context processor to make profile_complete available in all templates
 @app.context_processor
 def inject_profile_complete():
@@ -4154,7 +4194,8 @@ def inject_profile_complete():
         if user_type in ["1", "2"]:
             user = _get_request_current_user()
             if user:
-                profile_complete = check_profile_complete(user.id, user_type)
+                prof = _get_request_current_profile(user, user_type)
+                profile_complete = check_profile_complete(user.id, user_type, profile_obj=prof)
     except Exception:
         try:
             db.session.rollback()
@@ -4450,11 +4491,8 @@ def _apply_login_email_choice(user, form):
 
 @app.context_processor
 def inject_login_email_choice():
-    uid = session.get("user_id")
-    choice = ""
-    if session.get("email"):
-        u = User.query.filter_by(email=session["email"]).first()
-        choice = (u.login_email_choice or "") if u else ""
+    user = _get_request_current_user()
+    choice = (user.login_email_choice or "") if user else ""
     return dict(current_login_choice=choice)
 
 
@@ -13931,6 +13969,13 @@ def ai_profile_from_linkedin_url():
     app.logger.info(f"LINKEDIN_LOOKUP user={session['email']} url={url}")
     try:
         profile = _li.fetch_profile(url)
+    except _li.LinkedInPublicLimitedError as e:
+        return jsonify({
+            "success": True,
+            "partial": True,
+            "message": str(e),
+            "fields": {"linkedin_link": url},
+        })
     except _li.LinkedInError as e:
         return jsonify({"success": False, "message": str(e)}), e.status
     except Exception as e:
@@ -14082,12 +14127,15 @@ def _check_mentorship_completed(mentee_id, mentor_id):
     pct = round((completed / len(tasks)) * 100) if tasks else 0
     return pct >= 80 or completed == len(tasks), pct
 
-def _compute_profile_completeness_score(user_id, user_type):
+_SKILLS_DIST_CACHE = {}  # user_type -> (ts, [counts])
+
+
+def _compute_profile_completeness_score(user_id, user_type, profile_obj=None):
     """Return profile completeness as a 0-100 score."""
     if str(user_type) == "1":
-        result = calculate_mentor_profile_completion(user_id)
+        result = calculate_mentor_profile_completion(user_id, profile_obj=profile_obj)
     elif str(user_type) == "2":
-        result = calculate_mentee_profile_completion(user_id)
+        result = calculate_mentee_profile_completion(user_id, profile_obj=profile_obj)
     else:
         return 0
     return result.get("percentage", 0)
@@ -14101,53 +14149,54 @@ def _compute_profile_stats_dict(user_id, user_type):
         return calculate_mentee_profile_completion(user_id)
     return {"percentage": 100, "missing_fields": [], "completed_fields": 0, "total_fields": 0}
 
-def _compute_skills_percentile(user_id, user_type):
+def _compute_skills_percentile(user_id, user_type, profile_obj=None):
     """
     Calculate skills percentile among all users of the same type.
     Returns 0-100 percentile score.
     If user has 0 skills, returns 0.
     """
-    if user_type == "1":
-        profile = MentorProfile.query.filter_by(user_id=user_id).first()
+    ut = str(user_type)
+    if ut == "1":
+        profile = profile_obj if profile_obj is not None else MentorProfile.query.filter_by(user_id=user_id).first()
         user_skills = profile.skills if profile else ""
-        all_profiles = MentorProfile.query.all()
-        skill_field = 'skills'
-    elif user_type == "2":
-        profile = MenteeProfile.query.filter_by(user_id=user_id).first()
+    elif ut == "2":
+        profile = profile_obj if profile_obj is not None else MenteeProfile.query.filter_by(user_id=user_id).first()
         user_skills = profile.key_skills if profile else ""
-        all_profiles = MenteeProfile.query.all()
-        skill_field = 'key_skills'
     else:
         return 0
-    
+
     user_count = _count_skills(user_skills)
     if user_count == 0:
         return 0
-    
-    # Get skill counts for all users
-    all_counts = []
-    for p in all_profiles:
-        skills = getattr(p, skill_field, "") or ""
-        all_counts.append(_count_skills(skills))
-    
+
+    now_ts = time.time()
+    cached_dist = _SKILLS_DIST_CACHE.get(ut)
+    if cached_dist and (now_ts - cached_dist[0]) < 300:
+        all_counts = cached_dist[1]
+    else:
+        if ut == "1":
+            rows = MentorProfile.query.with_entities(MentorProfile.skills).all()
+        else:
+            rows = MenteeProfile.query.with_entities(MenteeProfile.key_skills).all()
+        all_counts = [_count_skills(r[0] or "") for r in rows]
+        _SKILLS_DIST_CACHE[ut] = (now_ts, all_counts)
+
     if not all_counts:
         return 50  # Default to median if no data
-    
-    # Calculate percentile: percentage of users with <= skills
-    # Using standard percentile formula: (number of values below + 0.5 * number equal) / total * 100
+
     below = sum(1 for c in all_counts if c < user_count)
     equal = sum(1 for c in all_counts if c == user_count)
     percentile = ((below + 0.5 * equal) / len(all_counts)) * 100
-    
+
     return round(percentile, 1)
 
 
-def _compute_profile_attractiveness_score(user_id, user_type):
+def _compute_profile_attractiveness_score(user_id, user_type, profile_obj=None):
     """
     Profile attractiveness based on skills percentile.
     Returns 0-100 score (percentile * 1, since percentile is already 0-100).
     """
-    return _compute_skills_percentile(user_id, user_type)
+    return _compute_skills_percentile(user_id, user_type, profile_obj=profile_obj)
 
 def _compute_supervisor_review_score(mentor_id):
     """Dynamic supervisor review score based on mentor's track record.
@@ -14870,7 +14919,7 @@ def _async_recalc_simple_rating(rtype, uid):
     t.start()
 
 @app.route("/api/mentor_rating_simple/<int:mentor_id>")
-def api_mentor_rating_simple(mentor_id, force_refresh=False):
+def api_mentor_rating_simple(mentor_id, force_refresh=False, persist=True):
     """Simple 5-criteria star rating for a mentor. Returns instantly from cache and refreshes in background."""
     if "email" not in session and not force_refresh:
         return jsonify({"success": False, "message": "Unauthorized"}), 401
@@ -14901,9 +14950,11 @@ def api_mentor_rating_simple(mentor_id, force_refresh=False):
         if not mentor:
             return jsonify({"success": False, "message": "Mentor not found"})
 
+        mentor_profile = MentorProfile.query.filter_by(user_id=mentor_id).first()
+
         # 1. Profile Completeness (0-5 stars)
         try:
-            profile_comp = _compute_profile_completeness_score(mentor_id, "1")
+            profile_comp = _compute_profile_completeness_score(mentor_id, "1", profile_obj=mentor_profile)
             profile_stars = round(profile_comp / 20, 1)
         except Exception:
             try:
@@ -14914,7 +14965,7 @@ def api_mentor_rating_simple(mentor_id, force_refresh=False):
 
         # 2. Useful Skills (0-5 stars)
         try:
-            profile_att = _compute_profile_attractiveness_score(mentor_id, "1")
+            profile_att = _compute_profile_attractiveness_score(mentor_id, "1", profile_obj=mentor_profile)
             skills_stars = round(profile_att / 20, 1)
         except Exception:
             try:
@@ -14923,43 +14974,60 @@ def api_mentor_rating_simple(mentor_id, force_refresh=False):
                 pass
             skills_stars = 0.0
 
-        # 3. Task Completion (0-5 stars) - based on task ratings across all mentorships
+        # 3 & 4. Batch-load mentorships, tasks, task ratings, and reflections once (no nested N+1 queries)
         has_task_data = False
         mentorships = []
         completed_count = 0
         total_tasks = 0
         completed_tasks = 0
         task_stars = 0.0
+        has_mentee_feedback = False
+        feedback_stars = 0.0
+        feedback_scores = []
+
         try:
             mentorships = MentorshipRequest.query.filter_by(
                 mentor_id=mentor_id, final_status="approved"
             ).all()
+            all_mentor_tasks = MenteeTask.query.filter_by(mentor_id=mentor_id).all()
+            tasks_by_mentee = {}
+            for _t in all_mentor_tasks:
+                tasks_by_mentee.setdefault(_t.mentee_id, []).append(_t)
+
+            pair_tasks_all = []
             for mr in mentorships:
-                done, _ = _check_mentorship_completed(mr.mentee_id, mr.mentor_id)
-                if done:
-                    completed_count += 1
-                pair_tasks = MenteeTask.query.filter_by(mentee_id=mr.mentee_id, mentor_id=mr.mentor_id).all()
-                total_tasks += len(pair_tasks)
-                completed_tasks += sum(1 for t in pair_tasks if t.status == "completed")
+                p_tasks = tasks_by_mentee.get(mr.mentee_id, [])
+                if p_tasks:
+                    done_cnt = sum(1 for t in p_tasks if t.status == "completed")
+                    if done_cnt == len(p_tasks) or (done_cnt / len(p_tasks) * 100) >= 80:
+                        completed_count += 1
+                    total_tasks += len(p_tasks)
+                    completed_tasks += done_cnt
+                    pair_tasks_all.extend(p_tasks)
+
+            task_ids = [t.id for t in pair_tasks_all]
+            ratings_by_task = {}
+            if task_ids:
+                for tr in TaskRating.query.filter(
+                    TaskRating.task_type == "master",
+                    TaskRating.mentor_id == mentor_id,
+                    TaskRating.task_id.in_(task_ids)
+                ).all():
+                    ratings_by_task.setdefault(tr.task_id, tr)
+
             has_task_data = total_tasks > 0
             if total_tasks > 0:
                 task_completion_pct = (completed_tasks / total_tasks * 100)
                 completion_stars = round(task_completion_pct / 20, 1)
-                task_rating_sum = 0
-                task_rating_count = 0
-                for mr in mentorships:
-                    pair_tasks = MenteeTask.query.filter_by(mentee_id=mr.mentee_id, mentor_id=mr.mentor_id).all()
-                    for t in pair_tasks:
-                        tr = TaskRating.query.filter_by(task_type="master", task_id=t.id, mentor_id=mentor_id).first()
-                        if tr:
-                            task_rating_count += 1
-                            task_rating_sum += tr.rating
-                if task_rating_count > 0:
-                    avg_task_rating = task_rating_sum / task_rating_count
-                else:
-                    avg_task_rating = 0
+                task_rating_vals = [ratings_by_task[tid].rating for tid in task_ids if tid in ratings_by_task and ratings_by_task[tid].rating is not None]
+                avg_task_rating = (sum(task_rating_vals) / len(task_rating_vals)) if task_rating_vals else 0
                 task_stars = round((completion_stars * 0.4 + avg_task_rating * 0.6), 1)
                 task_stars = min(5, max(0, task_stars))
+
+            for tid in task_ids:
+                tr = ratings_by_task.get(tid)
+                if tr and tr.rating and tr.rating > 0:
+                    feedback_scores.append(tr.rating)
         except Exception:
             try:
                 db.session.rollback()
@@ -14969,17 +15037,7 @@ def api_mentor_rating_simple(mentor_id, force_refresh=False):
             completed_tasks = 0
             task_stars = 0.0
 
-        # 4. Mentee Feedback (0-5 stars) - from mentee reflections/feedback on this mentor
-        has_mentee_feedback = False
-        feedback_stars = 0.0
         try:
-            feedback_scores = []
-            for mr in mentorships:
-                pair_tasks = MenteeTask.query.filter_by(mentee_id=mr.mentee_id, mentor_id=mr.mentor_id).all()
-                for t in pair_tasks:
-                    tr = TaskRating.query.filter_by(task_type="master", task_id=t.id, mentor_id=mentor_id).first()
-                    if tr and tr.rating and tr.rating > 0:
-                        feedback_scores.append(tr.rating)
             reflections = MentorReflection.query.filter_by(mentor_id=mentor_id).all()
             for ref in reflections:
                 if ref.extra:
@@ -15014,8 +15072,7 @@ def api_mentor_rating_simple(mentor_id, force_refresh=False):
                     coordinator_rating_count += 1
             coordinator_avg = (coordinator_rating_sum / coordinator_rating_count) if coordinator_rating_count > 0 else None
 
-            sup_profile = MentorProfile.query.filter_by(user_id=mentor_id).first()
-            admin_rating = float(sup_profile.supervisor_rating) if sup_profile and getattr(sup_profile, "supervisor_rating", None) is not None else None
+            admin_rating = float(mentor_profile.supervisor_rating) if mentor_profile and getattr(mentor_profile, "supervisor_rating", None) is not None else None
 
             if coordinator_avg is not None and admin_rating is not None:
                 mentorship_experience_stars = round((coordinator_avg + admin_rating) / 2, 1)
@@ -15065,7 +15122,8 @@ def api_mentor_rating_simple(mentor_id, force_refresh=False):
             }
         }
         _SIMPLE_RATING_CACHE[cache_key] = (time.time(), res_data)
-        _persist_ratings_to_disk()
+        if persist:
+            _persist_ratings_to_disk()
         return jsonify(res_data)
     except Exception as e:
         app.logger.error(f"Error in api_mentor_rating_simple: {e}")
@@ -15294,6 +15352,7 @@ def api_mentor_ratings_batch():
     ids = (request.get_json() or {}).get("ids", [])
     results = {}
     now = time.time()
+    calculated_any = False
     for uid in ids:
         try:
             uid_int = int(uid)
@@ -15303,13 +15362,16 @@ def api_mentor_ratings_batch():
                 if (now - cached[0] > 1800) and ("mentor", uid_int) not in _RECALC_IN_PROGRESS:
                     _async_recalc_simple_rating("mentor", uid_int)
             else:
-                resp = api_mentor_rating_simple(uid_int)
+                resp = api_mentor_rating_simple(uid_int, persist=False)
                 if hasattr(resp, "get_json"):
                     d = resp.get_json()
                     if d and d.get("success") and d.get("rating"):
                         results[str(uid_int)] = d.get("rating")
+                        calculated_any = True
         except Exception:
             continue
+    if calculated_any:
+        _persist_ratings_to_disk()
     return jsonify({"success": True, "ratings": results})
 
 
@@ -16026,9 +16088,59 @@ def institution_calendar():
     from datetime import datetime, date
     now = datetime.now()
 
+    # Batch-fetch participant Users and linked SGM tasks to eliminate N+1 queries
+    meeting_ids = [m.id for m in meetings]
+    sgm_tasks_by_meeting = {}
+    if meeting_ids:
+        for _pt in PersonalTask.query.filter(PersonalTask.sgm_meeting_id.in_(meeting_ids)).all():
+            sgm_tasks_by_meeting.setdefault(_pt.sgm_meeting_id, _pt)
+
+    needed_user_ids = set()
+    for m in meetings:
+        if m.requester_id:
+            needed_user_ids.add(m.requester_id)
+        if m.requested_to_id:
+            needed_user_ids.add(m.requested_to_id)
+        pi = all_pdata.get(m.id) or {}
+        for k in ("mentor_id", "mentee_id"):
+            if pi.get(k):
+                try:
+                    needed_user_ids.add(int(pi[k]))
+                except (ValueError, TypeError):
+                    pass
+        for k in ("mentor_ids", "mentee_ids"):
+            for uid in (pi.get(k) or []):
+                try:
+                    needed_user_ids.add(int(uid))
+                except (ValueError, TypeError):
+                    pass
+    cal_users_map = {u.id: u for u in User.query.filter(User.id.in_(needed_user_ids)).all()} if needed_user_ids else {}
+
     calendar_meetings = []
     for meeting in meetings:
-        mentor, mentee, participants_info = _resolve_meeting_participants(meeting)
+        participants_info = all_pdata.get(meeting.id) or {}
+        req_u = cal_users_map.get(meeting.requester_id) if meeting.requester_id else None
+        to_u = cal_users_map.get(meeting.requested_to_id) if meeting.requested_to_id else None
+        mentor = None
+        mentee = None
+        for _u in (req_u, to_u):
+            if not _u:
+                continue
+            if str(_u.user_type) == "2":
+                mentee = _u
+            elif str(_u.user_type) == "1":
+                mentor = _u
+        if not mentor and participants_info.get("mentor_id"):
+            try:
+                mentor = cal_users_map.get(int(participants_info["mentor_id"]))
+            except (ValueError, TypeError):
+                pass
+        if not mentee and participants_info.get("mentee_id"):
+            try:
+                mentee = cal_users_map.get(int(participants_info["mentee_id"]))
+            except (ValueError, TypeError):
+                pass
+
         meeting_datetime = datetime.combine(meeting.meeting_date, meeting.meeting_time)
         
         if meeting.status == "cancelled":
@@ -16038,29 +16150,45 @@ def institution_calendar():
         else:
             status = "upcoming"
         
-        # Resolve structured participants list
+        # Resolve structured participants list from pre-fetched map
         is_sgm_meeting = bool(participants_info.get("is_sgm") or participants_info.get("mentee_ids"))
         mentors_list_arr = []
         mentees_list_arr = []
         if participants_info.get("mentor_ids"):
-            m_users = User.query.filter(User.id.in_(participants_info["mentor_ids"])).all()
-            mentors_list_arr = [{"id": u.id, "name": u.name, "email": u.email} for u in m_users]
+            for _mid in participants_info["mentor_ids"]:
+                try:
+                    u = cal_users_map.get(int(_mid))
+                    if u:
+                        mentors_list_arr.append({"id": u.id, "name": u.name, "email": u.email})
+                except (ValueError, TypeError):
+                    pass
         elif mentor:
             mentors_list_arr.append({"id": mentor.id, "name": mentor.name, "email": mentor.email})
         elif participants_info.get("mentor_id"):
-            u = db.session.get(User, int(participants_info["mentor_id"]))
-            if u:
-                mentors_list_arr.append({"id": u.id, "name": u.name, "email": u.email})
+            try:
+                u = cal_users_map.get(int(participants_info["mentor_id"]))
+                if u:
+                    mentors_list_arr.append({"id": u.id, "name": u.name, "email": u.email})
+            except (ValueError, TypeError):
+                pass
 
         if participants_info.get("mentee_ids"):
-            m_users = User.query.filter(User.id.in_(participants_info["mentee_ids"])).all()
-            mentees_list_arr = [{"id": u.id, "name": u.name, "email": u.email} for u in m_users]
+            for _eid in participants_info["mentee_ids"]:
+                try:
+                    u = cal_users_map.get(int(_eid))
+                    if u:
+                        mentees_list_arr.append({"id": u.id, "name": u.name, "email": u.email})
+                except (ValueError, TypeError):
+                    pass
         elif mentee:
             mentees_list_arr.append({"id": mentee.id, "name": mentee.name, "email": mentee.email})
         elif participants_info.get("mentee_id"):
-            u = db.session.get(User, int(participants_info["mentee_id"]))
-            if u:
-                mentees_list_arr.append({"id": u.id, "name": u.name, "email": u.email})
+            try:
+                u = cal_users_map.get(int(participants_info["mentee_id"]))
+                if u:
+                    mentees_list_arr.append({"id": u.id, "name": u.name, "email": u.email})
+            except (ValueError, TypeError):
+                pass
 
         # Format display mentee if group
         if is_sgm_meeting and mentees_list_arr:
@@ -16076,6 +16204,12 @@ def institution_calendar():
         else:
             mentor_display_name = mentor.name if mentor else "Unknown Mentor"
             mentor_email_display = mentor.email if mentor else ""
+
+        linked_task_id = participants_info.get("task_id")
+        linked_task_type = participants_info.get("task_type") or "master"
+        if not linked_task_id and meeting.id in sgm_tasks_by_meeting:
+            linked_task_id = sgm_tasks_by_meeting[meeting.id].id
+            linked_task_type = "personal"
 
         tinfo = _resolve_meeting_type(meeting, participants_info)
         calendar_meetings.append({
@@ -16104,14 +16238,13 @@ def institution_calendar():
             "status": status,
             "description": _clean_meeting_description(meeting.meeting_description) or "No description provided",
             "meet_link": meeting.meet_link,
-            "task_id": (participants_info or {}).get("task_id"),
-            "task_type": (participants_info or {}).get("task_type") or "master",
+            "task_id": linked_task_id,
+            "task_type": linked_task_type,
             "include_institutions": participants_info.get("include_institutions", False) if participants_info else False,
             "created_at": meeting.created_at.strftime("%Y-%m-%d %H:%M:%S") if meeting.created_at else ""
         })
     
-    # Direct members of the institution
-    direct_mentors, direct_mentees = _get_institution_members(user, include_paired=False)
+    # Reuse direct members already fetched above
     direct_mentor_ids = set(m.id for m in direct_mentors)
     direct_mentee_ids = set(m.id for m in direct_mentees)
 
@@ -16207,7 +16340,7 @@ def institution_calendar():
     try:
         sgm_mentor_ids |= {m.id for m in _get_institution_members(user, include_paired=True)[0]}
         for _cm in calendar_meetings:
-            _pi = _get_meeting_participants(_cm.get("id")) or {}
+            _pi = all_pdata.get(_cm.get("id")) or {}
             for _mid in (_pi.get("mentor_ids") or []) + ([_pi["mentor_id"]] if _pi.get("mentor_id") else []):
                 try:
                     sgm_mentor_ids.add(int(_mid))
@@ -17130,23 +17263,7 @@ def inject_user_profile_pic():
     profile_pic = None
     if user:
         ut = session.get("user_type")
-        raw_profile = None
-        if ut == "1":
-            raw_profile = getattr(user, "mentor_profile", None) or MentorProfile.query.filter_by(user_id=user.id).first()
-        elif ut == "2":
-            raw_profile = getattr(user, "mentee_profile", None) or MenteeProfile.query.filter_by(user_id=user.id).first()
-        elif ut == "0":
-            raw_profile = getattr(user, "supervisor_profile", None) or SupervisorProfile.query.filter_by(user_id=user.id).first()
-        elif ut == "3":
-            raw_profile = getattr(user, "institution_profile", None) or Institution.query.filter_by(user_id=user.id).first()
-        elif ut == "4":
-            raw_profile = SellerProfile.query.filter_by(user_id=user.id).first()
-        
-        if isinstance(raw_profile, (list, tuple)):
-            profile = raw_profile[0] if raw_profile else None
-        else:
-            profile = raw_profile
-        
+        profile = _get_request_current_profile(user, ut)
         pic = getattr(profile, "profile_picture", None) if profile else None
         if pic:
             if pic.startswith("http://") or pic.startswith("https://"):
@@ -24297,7 +24414,8 @@ def supervisor_user_summary(user_id):
             add("People referred", SellerReferral.query.filter_by(seller_id=user.id).count())
     if ut in ("1", "2"):
         try:
-            completion = int(_compute_profile_completeness_score(user.id, ut) or 0)
+            _loaded_prof = locals().get("mp")
+            completion = int(_compute_profile_completeness_score(user.id, ut, profile_obj=_loaded_prof) or 0)
         except Exception:
             completion = None
         ref = SellerReferral.query.filter_by(user_id=user.id).first()
@@ -24370,6 +24488,9 @@ def supervisor_user_profile(user_id):
     user = db.session.get(User, user_id)
     if not user:
         return jsonify({"success": False, "message": "User not found"}), 404
+    if request.args.get("log_only"):
+        app.logger.info(f"ADMIN_PROFILE_VIEW admin_id={supervisor.id} target_id={user.id} target_type={user.user_type}")
+        return jsonify({"success": True})
     if not request.args.get("prefetch"):   # hover pre-loads are not views
         app.logger.info(f"ADMIN_PROFILE_VIEW admin_id={supervisor.id} target_id={user.id} target_type={user.user_type}")
 
@@ -24536,7 +24657,8 @@ def supervisor_user_profile(user_id):
 
     if ut in ("1", "2"):
         try:
-            completion = int(_compute_profile_completeness_score(user.id, ut) or 0)
+            _loaded_prof = locals().get("mp")
+            completion = int(_compute_profile_completeness_score(user.id, ut, profile_obj=_loaded_prof) or 0)
         except Exception:
             completion = None
         extra = section("Affiliation")

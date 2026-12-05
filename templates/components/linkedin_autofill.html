@@ -41,19 +41,60 @@
     var existing = form() && form().querySelector('[name="linkedin_link"]');
     if (existing && existing.value && !urlBox.value) urlBox.value = existing.value;
 
-    function apply(fields) {
+    function mapYearsOption(raw) {
+        var n = parseInt(String(raw || '').replace(/[^\d]/g, ''), 10);
+        if (isNaN(n)) return String(raw || '').trim();
+        if (n <= 2) return '0-2';
+        if (n <= 5) return '3-5';
+        if (n <= 10) return '6-10';
+        if (n <= 15) return '11-15';
+        return '15+';
+    }
+    function pickSelectOption(sel, rawVal) {
+        var v = String(rawVal || '').trim();
+        if (!v) return false;
+        var mapped = (sel.name === 'years_of_experience') ? mapYearsOption(v) : v;
+        var opts = Array.prototype.slice.call(sel.options || []);
+        var match = opts.find(function (o) { return o.value === mapped || o.value === v; })
+            || opts.find(function (o) { return o.value.toLowerCase() === mapped.toLowerCase() || o.text.trim().toLowerCase() === v.toLowerCase(); });
+        if (!match) return false;
+        sel.value = match.value;
+        return true;
+    }
+    function apply(fields, opts) {
         var f = form(), filled = [], kept = 0;
-        Object.keys(fields).forEach(function (name) {
-            var el = f && f.querySelector('[name="' + name + '"]');
-            // only plain text boxes; dropdowns have cascading logic and stay under user control
-            if (!el || !/^(INPUT|TEXTAREA)$/.test(el.tagName) || /file|checkbox|radio|hidden/.test(el.type || '')) return;
-            if (el.value && el.value.trim()) { kept++; return; }
-            el.value = fields[name];
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            el.classList.add('ring-2', 'ring-sky-300');
-            filled.push(name);
+        opts = opts || {};
+        Object.keys(fields || {}).forEach(function (name) {
+            var els = f ? f.querySelectorAll('[name="' + name + '"]') : [];
+            if (!els || !els.length) return;
+            var didFill = false, didKeep = false;
+            els.forEach(function (el) {
+                if (/file|checkbox|radio|hidden/.test(el.type || '')) return;
+                if (el.tagName === 'SELECT') {
+                    if (el.value && el.value.trim()) { didKeep = true; return; }
+                    if (pickSelectOption(el, fields[name])) {
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.classList.add('ring-2', 'ring-sky-300');
+                        didFill = true;
+                    }
+                    return;
+                }
+                if (!/^(INPUT|TEXTAREA)$/.test(el.tagName)) return;
+                if (el.value && el.value.trim()) { didKeep = true; return; }
+                el.value = fields[name];
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.classList.add('ring-2', 'ring-sky-300');
+                didFill = true;
+            });
+            if (didFill) filled.push(name);
+            else if (didKeep) kept++;
         });
+        if (opts.partial) {
+            var d = box.querySelector('details'); if (d) d.open = true;
+            say(opts.message || 'LinkedIn link filled. Upload your LinkedIn PDF below to fill remaining fields.', 'text-amber-700');
+            return;
+        }
         say(filled.length
             ? 'Filled ' + filled.length + ' field' + (filled.length > 1 ? 's' : '') + ' (highlighted)' +
               (kept ? '; ' + kept + ' already-filled field' + (kept > 1 ? 's were' : ' was') + ' left unchanged' : '') +
@@ -75,7 +116,7 @@
                     }
                     return;
                 }
-                apply(res.fields);
+                apply(res.fields, { partial: !!res.partial, message: res.message });
             })
             .catch(function () { say('Request failed. Check your connection and try again.', 'text-red-600'); })
             .then(function () { btn.disabled = false; });
