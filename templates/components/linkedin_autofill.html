@@ -16,7 +16,7 @@
         <span>This is my own LinkedIn profile.</span>
     </label>
     <details class="mt-3 text-xs text-sky-800/80">
-        <summary class="cursor-pointer select-none">Link not working? Upload your LinkedIn PDF instead</summary>
+        <summary class="cursor-pointer select-none">Link not working? Upload your LinkedIn PDF instead (works without a link lookup)</summary>
         <div class="flex flex-wrap items-center gap-3 mt-2">
             <input type="file" id="li-pdf" accept="application/pdf,.pdf"
                 class="text-sm text-slate-600 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-sky-100 file:text-sky-800 hover:file:bg-sky-200">
@@ -65,9 +65,16 @@
         btn.disabled = true;
         say('Reading your profile…', 'text-slate-500');
         request()
-            .then(function (r) { return r.json(); })
+            .then(function (r) { return r.json().then(function (j) { j._status = r.status; return j; }); })
             .then(function (res) {
-                if (!res.success) { say(res.message || failMsg, 'text-red-600'); return; }
+                if (!res.success) {
+                    say(res.message || failMsg, 'text-red-600');
+                    // the link lookup is not available (or found nothing): point to the PDF way, which always works
+                    if (res._status === 503 || res._status === 404 || res._status === 502) {
+                        var d = box.querySelector('details'); if (d) d.open = true;
+                    }
+                    return;
+                }
                 apply(res.fields);
             })
             .catch(function () { say('Request failed. Check your connection and try again.', 'text-red-600'); })

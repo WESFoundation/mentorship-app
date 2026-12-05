@@ -917,7 +917,10 @@ async function initializePage() {
     }
 
     // 2. Fetch tasks and populate filters immediately, then follow a "Feedback" link from the calendar (if any)
-    loadInstitutionTasks(true).then(handleFeedbackDeepLink);
+    // A calendar "Feedback" link opens its task straight away (it fetches just that one task);
+    // the full list loads alongside instead of before it.
+    const deep = handleFeedbackDeepLink();
+    loadInstitutionTasks(true).then(() => deep).catch(() => {});
 }
 
 // Opened from a meeting's "Feedback" button: show that meeting's task and open the feedback (reflection) modal.
@@ -933,27 +936,25 @@ async function handleFeedbackDeepLink() {
         showNotification('This meeting is not linked to a task. Open the task you want to give feedback on.', 'info');
         return;
     }
-    // Task ids on this page look like "personal_12" / "master_5"; the meeting only knows the number.
-    const matches = (t) => {
-        const sid = String(t.id);
-        return sid === String(tid) || sid === (ttype + '_' + tid) || sid.endsWith('_' + tid);
-    };
-    const find = () => allTasks.find(t => (!ttype || t.type === ttype) && matches(t))
-                    || allTasks.find(t => matches(t));
-    let task = find();
-    let guard = 0;
-    while (!task && window._hasMoreTasks && guard < 40) {   // the task may be on a later page
-        await loadInstitutionTasks(false);
-        task = find();
-        guard++;
+    const kind = ttype || 'master';
+    // Fast path: ask the server for just this one task, not the institution's whole list.
+    let task = null;
+    for (const k of [kind, kind === 'master' ? 'personal' : 'master']) {
+        try {
+            const r = await fetch('/get_institution_tasks_data?only_task=' + encodeURIComponent(k + '_' + tid));
+            const res = await r.json();
+            task = res && res.success && res.tasks && res.tasks[0];
+        } catch (e) {}
+        if (task) break;
     }
     if (!task) {
         showNotification('Could not find the task linked to this meeting. It may have been removed.', 'warning');
         return;
     }
+    if (!allTasks.some(t => String(t.id) === String(task.id))) allTasks = allTasks.concat([task]);
     viewTaskDetails(task.id, task.type);
-    // give the existing reflection a moment to load so the form opens pre-filled
-    setTimeout(openInstituteReflectionModal, 700);
+    try { await loadInstituteReflection(task.id); } catch (e) {}   // so the form opens pre-filled
+    openInstituteReflectionModal();
 }
 
 // Load analytics immediately on page load (does NOT load tasks)

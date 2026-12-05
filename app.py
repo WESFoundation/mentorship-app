@@ -3934,6 +3934,36 @@ def track_last_active():
     except Exception:
         db.session.rollback()
 
+# ---- Speed: compress text responses and let browsers keep static files for a while ----
+import gzip as _gzip
+app.config.setdefault("SEND_FILE_MAX_AGE_DEFAULT", 3600)
+_COMPRESSIBLE = ("text/html", "text/css", "text/plain", "application/json", "application/javascript",
+                 "text/javascript", "image/svg+xml", "application/xml")
+
+
+@app.after_request
+def compress_text_responses(response):
+    """gzip HTML / JSON / JS / CSS (typically 5-10x smaller) when the browser accepts it."""
+    try:
+        if (response.status_code != 200 or response.direct_passthrough or response.is_streamed
+                or "Content-Encoding" in response.headers
+                or "gzip" not in (request.headers.get("Accept-Encoding") or "").lower()):
+            return response
+        ctype = (response.mimetype or "").lower()
+        if ctype not in _COMPRESSIBLE:
+            return response
+        data = response.get_data()
+        if len(data) < 1024:
+            return response
+        response.set_data(_gzip.compress(data, compresslevel=5))
+        response.headers["Content-Encoding"] = "gzip"
+        response.headers["Content-Length"] = str(len(response.get_data()))
+        response.headers.add("Vary", "Accept-Encoding")
+    except Exception:
+        pass
+    return response
+
+
 # Register Mobile REST API Blueprint
 from mobile_api import register_mobile_api
 register_mobile_api(
@@ -7735,12 +7765,6 @@ def get_institution_tasks_data():
     all_mentors, institution_mentees_full = _get_institution_members(user, include_paired=True)
     institution_user_ids = list(set([m.id for m in institution_mentees_full] + [user.id]))
     
-    # Pre-fetch all ratings and meeting data in memory to avoid N+1 queries
-    ratings = TaskRating.query.all()
-    ratings_map = {(r.task_type, r.task_id): r.rating for r in ratings}
-    ratings_set = {(r.task_type, r.task_id) for r in ratings}
-    meetings_map = {m.id: m for m in MeetingRequest.query.all()}
-    all_pdata = _get_all_meeting_participants()
 
     mentor_corp_cache = {}
     def _is_mentor_corp(mentor_obj):
@@ -7752,8 +7776,76 @@ def get_institution_tasks_data():
 
     inst_id_val = institution_id or user.id
 
-    # Pre-fetch all mentee feedbacks and reflections in bulk
-    mentee_feedbacks = MenteeFeedback.query.all()
+    f_mentor_id = int(f_mentor) if f_mentor.isdigit() else None
+    f_mentee_id = int(f_mentee) if f_mentee.isdigit() else None
+
+    f_only = request.args.get("only_task", "").strip()   # "personal_12" / "master_5": just that one task
+    _only_type, _, _only_id = f_only.partition("_")
+    if _only_type not in ("personal", "master") or not _only_id.isdigit():
+        f_only = ""
+
+    # Get Personal Tasks (filtered)
+    pt_query = PersonalTask.query.filter(PersonalTask.mentee_id.in_(institution_user_ids))
+    if f_only:
+        pt_query = pt_query.filter(PersonalTask.id == (int(_only_id) if _only_type == "personal" else -1))
+    if f_mentee_id is not None:
+        pt_query = pt_query.filter_by(mentee_id=f_mentee_id)
+    if f_mentor_id is not None:
+        pt_query = pt_query.filter_by(mentor_id=f_mentor_id)
+    if f_priority and f_priority != 'all':
+        pt_query = pt_query.filter_by(priority=f_priority)
+    personal_tasks = pt_query.all()
+
+    # Get Mentee Tasks (Master Tasks, filtered)
+    mt_query = MenteeTask.query.filter(MenteeTask.mentee_id.in_(institution_user_ids))
+    if f_only:
+        mt_query = mt_query.filter(MenteeTask.id == (int(_only_id) if _only_type == "master" else -1))
+    if f_mentee_id is not None:
+        mt_query = mt_query.filter_by(mentee_id=f_mentee_id)
+    if f_mentor_id is not None:
+        mt_query = mt_query.filter_by(mentor_id=f_mentor_id)
+    mentee_tasks = mt_query.all()
+    
+    # Batch-fetch users and master tasks to eliminate N+1 queries
+    all_user_ids = set()
+    for t in personal_tasks:
+        all_user_ids.add(t.mentee_id)
+        if t.mentor_id:
+            all_user_ids.add(t.mentor_id)
+    for t in mentee_tasks:
+        all_user_ids.add(t.mentee_id)
+        if t.mentor_id:
+            all_user_ids.add(t.mentor_id)
+    users_map = {u.id: u for u in User.query.filter(User.id.in_(all_user_ids)).all()} if all_user_ids else {}
+
+    master_task_ids = {t.task_id for t in mentee_tasks if t.task_id}
+    master_tasks_map = {mt.id: mt for mt in MasterTask.query.filter(MasterTask.id.in_(master_task_ids)).all()} if master_task_ids else {}
+
+    # Only this institution's tasks matter: read just their ratings/feedback/reflections
+    # (these tables hold every user's rows, so scanning them whole is what made the page slow).
+    _personal_ids = {t.id for t in personal_tasks}
+    _master_ids = {t.id for t in mentee_tasks} | {t.task_id for t in mentee_tasks if t.task_id}
+
+    def _rows_for_tasks(model):
+        rows = []
+        for _tt, _ids in (("personal", list(_personal_ids)), ("master", list(_master_ids))):
+            for _i in range(0, len(_ids), 800):
+                rows += model.query.filter(model.task_type == _tt, model.task_id.in_(_ids[_i:_i + 800])).all()
+        return rows
+
+    ratings = _rows_for_tasks(TaskRating)
+    ratings_map = {(r.task_type, r.task_id): r.rating for r in ratings}
+    ratings_set = {(r.task_type, r.task_id) for r in ratings}
+    all_pdata = _get_all_meeting_participants()
+    meetings_map = {}
+    _pd_ids = list(all_pdata.keys())
+    for _i in range(0, len(_pd_ids), 800):
+        for _m in MeetingRequest.query.filter(MeetingRequest.id.in_(_pd_ids[_i:_i + 800])).all():
+            meetings_map[_m.id] = _m
+    _mentor_counts = {"personal": _mentor_submission_counts("personal", _personal_ids)}
+
+    # Pre-fetch mentee feedbacks and reflections in bulk
+    mentee_feedbacks = _rows_for_tasks(MenteeFeedback)
     mentee_fb_map = {(mf.task_type, mf.task_id): mf for mf in mentee_feedbacks}
     mentee_fb_dual_map = {(mf.task_type, mf.task_id, mf.mentee_id): mf for mf in mentee_feedbacks if mf.mentee_id}
     mentee_fb_set = set()
@@ -7762,7 +7854,7 @@ def get_institution_tasks_data():
             mentee_fb_set.add((mf.task_type, mf.task_id, mf.mentee_id))
             mentee_fb_set.add((mf.task_type, mf.task_id))
 
-    all_mentor_reflections = MentorReflection.query.all()
+    all_mentor_reflections = _rows_for_tasks(MentorReflection)
     mentor_refl_set = {(mr.task_type, mr.task_id) for mr in all_mentor_reflections if bool((mr.text or '').strip() or (mr.extra or '').strip())}
 
     inst_reflections = InstitutionReflection.query.filter_by(institution_id=inst_id_val).all()
@@ -7792,9 +7884,6 @@ def get_institution_tasks_data():
             return True
         return False
     
-    f_mentor_id = int(f_mentor) if f_mentor.isdigit() else None
-    f_mentee_id = int(f_mentee) if f_mentee.isdigit() else None
-
     tasks_data = []
 
     # Mentorship type per pair, so tasks can be labelled Anchor / Special instead of generic.
@@ -7809,38 +7898,11 @@ def get_institution_tasks_data():
     def _mentorship_category(mentee_id, mentor_id):
         return _pair_type.get((mentee_id, mentor_id), "Mentorship Task")
 
-    # Get Personal Tasks (filtered)
-    pt_query = PersonalTask.query.filter(PersonalTask.mentee_id.in_(institution_user_ids))
-    if f_mentee_id is not None:
-        pt_query = pt_query.filter_by(mentee_id=f_mentee_id)
-    if f_mentor_id is not None:
-        pt_query = pt_query.filter_by(mentor_id=f_mentor_id)
-    if f_priority and f_priority != 'all':
-        pt_query = pt_query.filter_by(priority=f_priority)
-    personal_tasks = pt_query.all()
-
-    # Get Mentee Tasks (Master Tasks, filtered)
-    mt_query = MenteeTask.query.filter(MenteeTask.mentee_id.in_(institution_user_ids))
-    if f_mentee_id is not None:
-        mt_query = mt_query.filter_by(mentee_id=f_mentee_id)
-    if f_mentor_id is not None:
-        mt_query = mt_query.filter_by(mentor_id=f_mentor_id)
-    mentee_tasks = mt_query.all()
-    
-    # Batch-fetch users and master tasks to eliminate N+1 queries
-    all_user_ids = set()
-    for t in personal_tasks:
-        all_user_ids.add(t.mentee_id)
-        if t.mentor_id:
-            all_user_ids.add(t.mentor_id)
-    for t in mentee_tasks:
-        all_user_ids.add(t.mentee_id)
-        if t.mentor_id:
-            all_user_ids.add(t.mentor_id)
-    users_map = {u.id: u for u in User.query.filter(User.id.in_(all_user_ids)).all()} if all_user_ids else {}
-
-    master_task_ids = {t.task_id for t in mentee_tasks if t.task_id}
-    master_tasks_map = {mt.id: mt for mt in MasterTask.query.filter(MasterTask.id.in_(master_task_ids)).all()} if master_task_ids else {}
+    _sgm_ids = set()
+    for _t in personal_tasks:
+        if (getattr(_t, 'category', None) or '').lower() == 'sgm':
+            _sgm_ids.update(_t.sgm_mentor_id_list or [])
+    _sgm_user_map = {u.id: u for u in User.query.filter(User.id.in_(_sgm_ids)).all()} if _sgm_ids else {}
 
     for task in personal_tasks:
         mentee = users_map.get(task.mentee_id)
@@ -7857,10 +7919,8 @@ def get_institution_tasks_data():
         _cat_key = (getattr(task, 'category', None) or 'personal').lower()
         _is_sgm = _cat_key == 'sgm'
         _sgm_mentors = task.sgm_mentor_id_list if _is_sgm else []
-        _sgm_names = []
-        if _sgm_mentors:
-            _sgm_names = [u.name for u in
-                          User.query.filter(User.id.in_(_sgm_mentors)).all()]
+        _sgm_users = [_sgm_user_map[i] for i in _sgm_mentors if i in _sgm_user_map]
+        _sgm_names = [u.name for u in _sgm_users]
         tasks_data.append({
             "id": f"personal_{task.id}",
             "serial": f"P-{task.id}",
@@ -7878,9 +7938,9 @@ def get_institution_tasks_data():
             "categoryKey": _cat_key,
             "isSGM": _is_sgm,
             "sgmMentorNames": _sgm_names,
-            "sgmMentorEmails": [u.email for u in User.query.filter(User.id.in_(_sgm_mentors)).all()] if _sgm_mentors else [],
+            "sgmMentorEmails": [u.email for u in _sgm_users],
             "sgmMeetingId": task.sgm_meeting_id if _is_sgm else None,
-            "mentorFeedbackCount": _mentor_submission_count("personal", task.id),
+            "mentorFeedbackCount": _mentor_counts["personal"].get(task.id, 0),
             "mentorId": task.mentor_id,
             "mentorName": ", ".join(_sgm_names) if _sgm_names else (mentor.name if mentor else "Self-assigned"),
             "mentorEmail": mentor.email if mentor else "",
@@ -7938,6 +7998,9 @@ def get_institution_tasks_data():
             "isCritical": (task.status != "completed" and t_status != "done")
         })
     
+    if f_only:   # calendar "Feedback" deep link: just this one task, nothing else
+        return jsonify({"success": True, "tasks": tasks_data, "total": len(tasks_data), "single": True})
+
     # Apply status, type, and category filters (after status computation)
     if f_status:
         if f_status == 'done':
@@ -13856,8 +13919,9 @@ def ai_profile_from_linkedin_url():
     if not _li.is_configured():
         app.logger.warning(f"LinkedIn link autofill requested but not configured: {_li.status()[1]}")
         return jsonify({"success": False,
-                        "message": "Filling from a LinkedIn link isn't set up on this server yet. "
-                                   "Please upload your LinkedIn PDF or fill the form by hand."}), 503
+                        "message": "Filling from a link isn't available on this server yet. "
+                                   "Please use \"Upload your LinkedIn PDF\" below (On LinkedIn: More > Save to PDF) - "
+                                   "it fills the same fields."}), 503
     try:
         url = _li.normalize_url(data.get("url"))
     except _li.LinkedInError as e:
@@ -24306,7 +24370,8 @@ def supervisor_user_profile(user_id):
     user = db.session.get(User, user_id)
     if not user:
         return jsonify({"success": False, "message": "User not found"}), 404
-    app.logger.info(f"ADMIN_PROFILE_VIEW admin_id={supervisor.id} target_id={user.id} target_type={user.user_type}")
+    if not request.args.get("prefetch"):   # hover pre-loads are not views
+        app.logger.info(f"ADMIN_PROFILE_VIEW admin_id={supervisor.id} target_id={user.id} target_type={user.user_type}")
 
     ut = str(user.user_type or "")
     role = {"0": "Admin", "1": "Mentor", "2": "Mentee", "3": "Institution", "4": "Partner"}.get(ut, "User")

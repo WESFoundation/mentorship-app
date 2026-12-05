@@ -128,7 +128,27 @@ PROFILE_HELP = {
 }
 
 
+def _extract_profile_from_pdf_locally(pdf_bytes, role):
+    """No AI key: read LinkedIn's own PDF layout on this server instead."""
+    import linkedin_provider
+    try:
+        import linkedin_pdf_local
+        profile = linkedin_pdf_local.read_pdf(pdf_bytes)
+    except ImportError:
+        raise AIError("Reading PDFs is not installed on this server (pip install pypdf).")
+    except Exception as err:
+        logger.warning("Local LinkedIn PDF read failed: %s", err)
+        raise AIError("We could not read that PDF. Please use the PDF from LinkedIn's "
+                      "More > Save to PDF, or fill the form by hand.")
+    fields = linkedin_provider.map_to_fields(profile, role)
+    if profile.get("linkedin_url"):
+        fields["linkedin_link"] = profile["linkedin_url"]
+    return fields
+
+
 def extract_profile_from_pdf(pdf_bytes, role):
+    if not llm_configured():
+        return _extract_profile_from_pdf_locally(pdf_bytes, role)
     allowed = PROFILE_FIELDS["mentor" if role == "mentor" else "mentee"]
     spec = "\n".join(f'- "{k}": {PROFILE_HELP.get(k, k)}' for k in allowed)
     system = (

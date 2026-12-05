@@ -127,6 +127,15 @@
             {% endfor %}
           </select>
 
+          <!-- State / Province -->
+          <select name="state" id="mentor-state-filter" data-no-search
+            class="w-auto shrink-0 px-2.5 py-1.5 border border-gray-300 rounded-lg text-xs sm:text-sm text-gray-700 bg-white font-medium cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition">
+            <option value="">All States / Provinces</option>
+            {% for s in states %}
+            <option value="{{ s }}" {% if selected_state == s %}selected{% endif %}>{{ s }}</option>
+            {% endfor %}
+          </select>
+
           <!-- City -->
           <select name="city" id="mentor-city-filter" data-no-search
             class="w-auto shrink-0 px-2.5 py-1.5 border border-gray-300 rounded-lg text-xs sm:text-sm text-gray-700 bg-white cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition">
@@ -956,15 +965,7 @@
       const taskStarsEl = document.getElementById('modalTaskStars');
       const supStarsEl = document.getElementById('modalSupStars');
 
-      if (finalRatingEl) finalRatingEl.textContent = '--';
-      supRenderPopupStars('modalRatingStars', 0);
-      if (profileStarsEl) profileStarsEl.textContent = 'Loading...';
-      if (skillsStarsEl) skillsStarsEl.textContent = 'Loading...';
-      if (expStarsEl) expStarsEl.textContent = 'Loading...';
-      if (taskStarsEl) taskStarsEl.textContent = 'Loading...';
-      if (supStarsEl) supStarsEl.textContent = 'Loading...';
-
-      fetchSupRating(uid).then(rating => {
+      const applyRating = (rating) => {
         if (!rating) {
           if (finalRatingEl) finalRatingEl.textContent = '0.0';
           supRenderPopupStars('modalRatingStars', 0);
@@ -982,13 +983,27 @@
         if (expStarsEl) expStarsEl.textContent = (rating.mentorship_experience != null ? rating.mentorship_experience.toFixed(1) : '0.0') + ' / 5.0';
         if (taskStarsEl) taskStarsEl.textContent = (rating.task_completion != null ? rating.task_completion.toFixed(1) : '0.0') + ' / 5.0';
         if (supStarsEl) {
-          if (rating.has_mentee_feedback) {
-            supStarsEl.textContent = rating.mentee_feedback.toFixed(1) + ' / 5.0';
-          } else {
-            supStarsEl.textContent = 'N/A';
-          }
+          supStarsEl.textContent = rating.has_mentee_feedback ? rating.mentee_feedback.toFixed(1) + ' / 5.0' : 'N/A';
         }
-      });
+      };
+
+      // Show the rating we already have (loaded for the list, or remembered from last visit) at once;
+      // only wait on the server when there is nothing to show, and never wait twice for the same mentor.
+      let known = supRatingCache[uid];
+      if (!known) {
+        try { known = JSON.parse(localStorage.getItem('mentor_rating_' + uid) || 'null'); } catch (e) { known = null; }
+      }
+      if (known) {
+        applyRating(known);
+        if (!supRatingFresh.has(String(uid))) {
+          fetchSupRating(uid).then(r => { if (r) applyRating(r); });   // quiet refresh
+        }
+      } else {
+        if (finalRatingEl) finalRatingEl.textContent = '--';
+        supRenderPopupStars('modalRatingStars', 0);
+        [profileStarsEl, skillsStarsEl, expStarsEl, taskStarsEl, supStarsEl].forEach(el => { if (el) el.textContent = 'Loading...'; });
+        fetchSupRating(uid).then(applyRating);
+      }
     }
   }
 
@@ -1084,6 +1099,7 @@
   }
 
   const supRatingCache = {};
+  const supRatingFresh = new Set();   // mentors whose rating was fetched during this page visit
 
   function displayMentorRatingInRow(uid, rating) {
     if (!rating || rating.final_rating == null) return;
@@ -1121,6 +1137,7 @@
       const data = await res.json();
       if (data && data.success && data.rating) {
         supRatingCache[uid] = data.rating;
+        supRatingFresh.add(String(uid));
         try { localStorage.setItem('mentor_rating_' + uid, JSON.stringify(data.rating)); } catch (e) {}
         return data.rating;
       }
@@ -1151,6 +1168,7 @@
             const r = bData.ratings[uid];
             if (r) {
               supRatingCache[uid] = r;
+              supRatingFresh.add(String(uid));
               try { localStorage.setItem('mentor_rating_' + uid, JSON.stringify(r)); } catch (e) {}
               displayMentorRatingInRow(uid, r);
             }
