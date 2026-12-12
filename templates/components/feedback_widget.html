@@ -2,13 +2,13 @@
    plus window.openFeedbackReport(kind) for menu items. Self-contained: no framework needed.
    Send to POST /feedback_report; admins read them at /supervisor/feedback_reports. #}
 <style>
-  #fb-fab { position: fixed; right: 18px; bottom: 18px; z-index: 9990; display: inline-flex; align-items: center; gap: 8px;
+  #fb-fab { position: fixed; right: 104px; bottom: 39px; z-index: 9990; display: inline-flex; align-items: center; gap: 8px;
     padding: 12px 18px; border: 0; border-radius: 999px; cursor: pointer; font: 600 14px/1 system-ui, sans-serif; color: #fff;
     background: linear-gradient(135deg, #2563eb, #7c3aed); box-shadow: 0 8px 24px rgba(37, 99, 235, .45); transition: transform .15s, box-shadow .15s; }
   #fb-fab:hover { transform: translateY(-2px); box-shadow: 0 12px 28px rgba(37, 99, 235, .55); }
   #fb-fab:focus-visible, .fb-chip:focus-within, #fb-modal button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
   #fb-fab svg { width: 20px; height: 20px; }
-  @media (max-width: 520px) { #fb-fab { padding: 13px; right: 14px; bottom: 14px; } #fb-fab .fb-fab-text { display: none; } }
+  @media (max-width: 520px) { #fb-fab { padding: 13px; right: 100px; bottom: 36px; } #fb-fab .fb-fab-text { display: none; } }
   #fb-modal { --fb-bg: #fff; --fb-ink: #0f172a; --fb-muted: #64748b; --fb-line: #e2e8f0; --fb-soft: #f1f5f9; --fb-brand: #2563eb; --fb-bad: #dc2626; --fb-ok: #059669;
     position: fixed; inset: 0; z-index: 10001; display: none; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, .55); font-family: system-ui, sans-serif; }
   #fb-modal.fb-open { display: flex; }
