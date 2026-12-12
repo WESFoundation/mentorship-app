@@ -979,7 +979,7 @@
                 <textarea id="rating-strengths" name="strengths" rows="2" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="Any other observations..."></textarea>
             </div>
             
-            {% with vf_id='vf-rating', vf_form='mentor_rating', vf_map='{"feedback":"rating-feedback","strengths":"rating-strengths"}' %}{% include 'components/ai_voice_feedback.html' %}{% endwith %}
+            {% with vf_id='vf-rating', vf_form='mentor_rating', vf_map='{"rating":"selected-rating","feedback":"rating-feedback","strengths":"rating-strengths"}' %}{% include 'components/ai_voice_feedback.html' %}{% endwith %}
 
             <div class="flex justify-end gap-3 pt-4 border-t border-gray-200">
                 <button type="button" onclick="closeRatingModal()" class="px-4 py-2 text-gray-600 hover:text-gray-800 transition">Cancel</button>
@@ -1584,6 +1584,14 @@ function initializeStarRating() {
     }
     
     resetStars();
+    const hiddenRatingInput = document.getElementById('selected-rating');
+    if (hiddenRatingInput && !hiddenRatingInput.dataset.changeBound) {
+        hiddenRatingInput.dataset.changeBound = '1';
+        hiddenRatingInput.addEventListener('change', function() {
+            const val = parseInt(this.value) || 0;
+            setRating(val);
+        });
+    }
 }
 
 function setRating(rating) {

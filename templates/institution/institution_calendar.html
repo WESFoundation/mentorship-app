@@ -860,7 +860,7 @@
                         <button type="button" onclick="toggleAllEditSgmMentees(false)" class="px-2.5 py-1.5 text-xs font-medium text-gray-600 bg-gray-50 border border-gray-200 rounded-lg hover:bg-gray-100">Clear</button>
                     </div>
                     <div id="edit-sgm-mentees-checklist" class="max-h-44 overflow-y-auto border border-gray-200 rounded-xl p-2 bg-gray-50 space-y-1">
-                        {% for mentee in mentees %}
+                        {% for mentee in (sgm_mentees if sgm_mentees is defined else mentees) %}
                         <label class="edit-sgm-mentee-row flex items-center justify-between p-2 rounded-lg hover:bg-white cursor-pointer transition text-xs border border-transparent hover:border-gray-200" data-name="{{ (mentee.name or '') | lower }}" data-email="{{ (mentee.email or '') | lower }}">
                             <div class="flex items-center gap-2.5">
                                 <input type="checkbox" value="{{ mentee.id }}" onchange="updateEditSgmMenteesCount()" class="edit-sgm-mentee-cb rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4">
@@ -1736,9 +1736,9 @@ function openMeetingModal(meeting) {
                 <span class="text-xs text-gray-400">Created: ${formatMeetingDateTime(meeting.created_at)}</span>
                 <div class="flex flex-wrap items-center gap-2">
                     ${!isCancelled ? `
-                    <a href="${feedbackUrl}" class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 border border-indigo-200 text-sm font-medium rounded-lg hover:bg-indigo-100 transition">
+                    <button type="button" onclick="openCalendarFeedback()" class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 border border-indigo-200 text-sm font-medium rounded-lg hover:bg-indigo-100 transition">
                         Feedback
-                    </a>` : ''}
+                    </button>` : ''}
                     ${(!isCancelled && isUpcoming) ? `
                     <button type="button" onclick="cancelMeeting(${meeting.id}, this)" class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 text-sm font-medium rounded-lg hover:bg-amber-100 transition">
                         Cancel Session
@@ -1977,30 +1977,75 @@ function openEditMeetingModal() {
     const editSgmMentorsList = document.getElementById('edit-sgm-mentors-checklist');
     const editSgmMenteesList = document.getElementById('edit-sgm-mentees-checklist');
     const editSgmSection = document.getElementById('edit-sgm-participants-section');
-    
-    if (meeting.is_sgm || (meeting.mentees && meeting.mentees.length > 1) || (meeting.mentors && meeting.mentors.length > 1)) {
+    const editMentorFilter = document.getElementById('edit-sgm-mentor-filter');
+    const editMenteeFilter = document.getElementById('edit-sgm-mentee-filter');
+    if (editMentorFilter) editMentorFilter.value = '';
+    if (editMenteeFilter) editMenteeFilter.value = '';
+    filterEditSgmMentors('');
+    filterEditSgmMentees('');
+    window._editSgmInitialMentorIds = new Set();
+    window._editSgmInitialMenteeIds = new Set();
+
+    const isSgmEdit = !!(meeting.is_sgm || (meeting.mentees && meeting.mentees.length > 1) || (meeting.mentors && meeting.mentors.length > 1));
+    if (isSgmEdit) {
         if (editSgmSection) editSgmSection.classList.remove('hidden');
-        
-        // Populate mentor checkboxes
-        if (editSgmMentorsList && meeting.mentors) {
+
+        // Build complete mentor ID set from mentor_ids, mentors[], and mentor_id
+        if (editSgmMentorsList) {
             const assignedMentorIds = new Set((meeting.mentor_ids || []).map(String));
-            // Also check legacy mentor_id
+            (meeting.mentors || []).forEach(function(m) {
+                if (m && m.id) assignedMentorIds.add(String(m.id));
+            });
             if (meeting.mentor_id) assignedMentorIds.add(String(meeting.mentor_id));
-            
+
+            // Inject any assigned mentor missing from static checklist so saving never drops them
+            const existingMentorCbIds = new Set();
             editSgmMentorsList.querySelectorAll('.edit-sgm-mentor-cb').forEach(function(cb) {
-                cb.checked = assignedMentorIds.has(String(cb.value));
+                existingMentorCbIds.add(String(cb.value));
+                const checked = assignedMentorIds.has(String(cb.value));
+                cb.checked = checked;
+                if (checked) window._editSgmInitialMentorIds.add(String(cb.value));
+            });
+            (meeting.mentors || []).forEach(function(m) {
+                if (!m || !m.id || existingMentorCbIds.has(String(m.id))) return;
+                const row = document.createElement('label');
+                row.className = 'edit-sgm-mentor-row flex items-center justify-between p-1.5 rounded-lg hover:bg-white cursor-pointer transition text-xs border border-transparent hover:border-gray-200';
+                row.dataset.name = (m.name || '').toLowerCase();
+                row.dataset.email = (m.email || '').toLowerCase();
+                row.innerHTML = `<div class="flex items-center gap-2.5"><input type="checkbox" value="${m.id}" data-mentor-name="${m.name || ''}" onchange="updateEditSgmMentorsCount()" class="edit-sgm-mentor-cb rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4" checked><div><p class="font-semibold text-gray-800">${m.name || 'Mentor'}</p><p class="text-[11px] text-gray-500">${m.email || ''}</p></div></div>`;
+                editSgmMentorsList.appendChild(row);
+                window._editSgmInitialMentorIds.add(String(m.id));
             });
             updateEditSgmMentorsCount();
         }
-        
-        // Populate mentee checkboxes
-        if (editSgmMenteesList && meeting.mentees) {
+
+        // Build complete mentee ID set from mentee_ids, mentees[], and mentee_id
+        if (editSgmMenteesList) {
             const assignedMenteeIds = new Set((meeting.mentee_ids || []).map(String));
-            // Also check legacy mentee_id
-            if (meeting.mentee_id) assignedMenteeIds.add(String(meeting.mentee_id));
-            
+            (meeting.mentees || []).forEach(function(m) {
+                if (m && m.id) assignedMenteeIds.add(String(m.id));
+            });
+            if (meeting.mentee_id && (!meeting.mentees || meeting.mentees.length === 0)) {
+                assignedMenteeIds.add(String(meeting.mentee_id));
+            }
+
+            // Inject any assigned mentee missing from static checklist so saving never drops them
+            const existingMenteeCbIds = new Set();
             editSgmMenteesList.querySelectorAll('.edit-sgm-mentee-cb').forEach(function(cb) {
-                cb.checked = assignedMenteeIds.has(String(cb.value));
+                existingMenteeCbIds.add(String(cb.value));
+                const checked = assignedMenteeIds.has(String(cb.value));
+                cb.checked = checked;
+                if (checked) window._editSgmInitialMenteeIds.add(String(cb.value));
+            });
+            (meeting.mentees || []).forEach(function(m) {
+                if (!m || !m.id || existingMenteeCbIds.has(String(m.id))) return;
+                const row = document.createElement('label');
+                row.className = 'edit-sgm-mentee-row flex items-center justify-between p-2 rounded-lg hover:bg-white cursor-pointer transition text-xs border border-transparent hover:border-gray-200';
+                row.dataset.name = (m.name || '').toLowerCase();
+                row.dataset.email = (m.email || '').toLowerCase();
+                row.innerHTML = `<div class="flex items-center gap-2.5"><input type="checkbox" value="${m.id}" onchange="updateEditSgmMenteesCount()" class="edit-sgm-mentee-cb rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4" checked><div><p class="font-semibold text-gray-800">${m.name || 'Mentee'}</p><p class="text-[11px] text-gray-500">${m.email || ''}</p></div></div>`;
+                editSgmMenteesList.appendChild(row);
+                window._editSgmInitialMenteeIds.add(String(m.id));
             });
             updateEditSgmMenteesCount();
         }
@@ -2139,33 +2184,52 @@ document.getElementById('editMeetingForm').addEventListener('submit', function(e
         meetLink = 'https://teams.live.com/meet/create';
     }
 
+    var editSgmSec = document.getElementById('edit-sgm-participants-section');
+    var isSgmVisible = editSgmSec && !editSgmSec.classList.contains('hidden');
+    var mentorIds = isSgmVisible ? Array.from(document.querySelectorAll('#edit-sgm-mentors-checklist .edit-sgm-mentor-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); }) : [];
+    var menteeIds = isSgmVisible ? Array.from(document.querySelectorAll('#edit-sgm-mentees-checklist .edit-sgm-mentee-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); }) : [];
+    if (isSgmVisible && mentorIds.length === 0) {
+        showEditStatus('Please select at least one mentor for this SGM session.', 'error');
+        return;
+    }
+    if (isSgmVisible && menteeIds.length === 0) {
+        showEditStatus('Please select at least one mentee for this SGM session.', 'error');
+        return;
+    }
+    var mentorIdStrSet = new Set(mentorIds.map(String));
+    var menteeIdStrSet = new Set(menteeIds.map(String));
+    var removedMentorIds = isSgmVisible ? Array.from(window._editSgmInitialMentorIds || []).filter(function(id) { return !mentorIdStrSet.has(id); }).map(function(id) { return parseInt(id, 10); }) : [];
+    var removedMenteeIds = isSgmVisible ? Array.from(window._editSgmInitialMenteeIds || []).filter(function(id) { return !menteeIdStrSet.has(id); }).map(function(id) { return parseInt(id, 10); }) : [];
+
     var submitBtn = document.getElementById('edit-submit');
     submitBtn.disabled = true;
     submitBtn.innerHTML = '<svg class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg> Saving...';
 
-    // Collect SGM participant data
-    var mentorIds = Array.from(document.querySelectorAll('#edit-sgm-mentors-checklist .edit-sgm-mentor-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); });
-    var menteeIds = Array.from(document.querySelectorAll('#edit-sgm-mentees-checklist .edit-sgm-mentee-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); });
+    var payload = {
+        meeting_id: meetingId,
+        mentor_id: mentorId,
+        mentee_id: menteeId,
+        title: title,
+        description: description,
+        date: date,
+        start_time: startTime,
+        duration: duration,
+        platform: platform,
+        meet_link: meetLink,
+        timezone: timezone,
+        include_institutions: document.getElementById('edit-include-institutions').checked
+    };
+    if (isSgmVisible) {
+        payload.mentor_ids = mentorIds;
+        payload.mentee_ids = menteeIds;
+        payload.removed_mentor_ids = removedMentorIds;
+        payload.removed_mentee_ids = removedMenteeIds;
+    }
 
     fetch('/update_meeting_ajax', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            meeting_id: meetingId,
-            mentor_id: mentorId,
-            mentee_id: menteeId,
-            title: title,
-            description: description,
-            date: date,
-            start_time: startTime,
-            duration: duration,
-            platform: platform,
-            meet_link: meetLink,
-            timezone: timezone,
-            include_institutions: document.getElementById('edit-include-institutions').checked,
-            mentor_ids: mentorIds,
-            mentee_ids: menteeIds
-        })
+        body: JSON.stringify(payload)
     })
     .then(async function(r) {
         var data;
@@ -3476,14 +3540,258 @@ if (sgmForm) {
     sgmForm.addEventListener('submit', handleScheduleSgm);
 }
 
+// ========== INSTANT INLINE CALENDAR FEEDBACK ==========
+let _calFeedbackTask = null;
+
+window.RA_getTask = function () {
+    return _calFeedbackTask && _calFeedbackTask.id
+        ? { type: _calFeedbackTask.type || 'master', id: String(_calFeedbackTask.id) }
+        : null;
+};
+
+function _calReflectionCacheKey(type, id) {
+    return 'inst_reflection_' + (type || 'master') + '_' + id;
+}
+
+function openCalendarFeedback() {
+    if (!currentDetailMeeting) return;
+    const meeting = currentDetailMeeting;
+    const modal = document.getElementById('cal-feedback-modal');
+    const titleEl = document.getElementById('cal-fb-meeting-title');
+    const pickerWrap = document.getElementById('cal-fb-task-picker-wrap');
+    const pickerEl = document.getElementById('cal-fb-task-picker');
+    const tasksLinkEl = document.getElementById('cal-fb-open-tasks');
+    const inputEl = document.getElementById('cal-reflection-input');
+    const notesEl = document.getElementById('cal-notes-input');
+    const statusEl = document.getElementById('cal-reflection-status');
+    const saveBtn = document.getElementById('cal-fb-save-btn');
+    const bodyWrap = document.getElementById('cal-fb-form-fields');
+    const noTaskWrap = document.getElementById('cal-fb-no-task');
+
+    titleEl.textContent = meeting.title || 'Meeting Feedback';
+    const fallbackUrl = "{{ url_for('institution_all_tasks') }}" + '?feedback=1&meeting_id=' + meeting.id +
+        (meeting.task_id ? '&task_id=' + encodeURIComponent(meeting.task_id) + '&task_type=' + encodeURIComponent(meeting.task_type || 'master') : '');
+    if (tasksLinkEl) tasksLinkEl.href = fallbackUrl;
+
+    statusEl.classList.add('hidden');
+    statusEl.textContent = '';
+    inputEl.value = '';
+    notesEl.value = '';
+    pickerWrap.classList.add('hidden');
+    noTaskWrap.classList.add('hidden');
+    bodyWrap.classList.remove('hidden');
+    saveBtn.disabled = false;
+
+    const raInput = document.getElementById('ra-file-inst-cal');
+    const raName = document.getElementById('ra-file-inst-cal-name');
+    if (raInput) raInput.value = '';
+    if (raName) raName.textContent = '';
+
+    modal.classList.remove('hidden');
+
+    if (meeting.task_id) {
+        _setCalFeedbackTask(meeting.task_type || 'master', meeting.task_id);
+        return;
+    }
+
+    // Meeting has no direct task_id: check active tasks for the mentor/mentee pair in background
+    if (meeting.mentee_id && meeting.mentor_id) {
+        _calFeedbackTask = null;
+        pickerEl.innerHTML = '<option value="">Loading tasks...</option>';
+        pickerWrap.classList.remove('hidden');
+        fetch('/get_tasks_for_mentorship?mentee_id=' + encodeURIComponent(meeting.mentee_id) + '&mentor_id=' + encodeURIComponent(meeting.mentor_id), { credentials: 'same-origin' })
+            .then(r => r.json())
+            .then(data => {
+                const tasks = (data && data.tasks) || [];
+                if (!tasks.length) {
+                    pickerWrap.classList.add('hidden');
+                    bodyWrap.classList.add('hidden');
+                    noTaskWrap.classList.remove('hidden');
+                    saveBtn.disabled = true;
+                    return;
+                }
+                pickerEl.innerHTML = tasks.map(t => `<option value="${t.task_type || 'master'}:${t.id}">${escHtml(t.title || ('Task #' + t.id))}</option>`).join('');
+                const first = tasks[0];
+                _setCalFeedbackTask(first.task_type || 'master', first.id);
+            })
+            .catch(() => {
+                pickerWrap.classList.add('hidden');
+                bodyWrap.classList.add('hidden');
+                noTaskWrap.classList.remove('hidden');
+                saveBtn.disabled = true;
+            });
+    } else {
+        _calFeedbackTask = null;
+        bodyWrap.classList.add('hidden');
+        noTaskWrap.classList.remove('hidden');
+        saveBtn.disabled = true;
+    }
+}
+
+function _setCalFeedbackTask(type, id) {
+    _calFeedbackTask = { type: type || 'master', id: String(id) };
+    const inputEl = document.getElementById('cal-reflection-input');
+    const notesEl = document.getElementById('cal-notes-input');
+    try {
+        const cached = JSON.parse(localStorage.getItem(_calReflectionCacheKey(_calFeedbackTask.type, _calFeedbackTask.id)) || 'null');
+        if (cached) {
+            if (cached.text) inputEl.value = cached.text;
+            if (cached.notes) notesEl.value = cached.notes;
+        }
+    } catch (e) {}
+    const expectedKey = _calFeedbackTask.type + '_' + _calFeedbackTask.id;
+    fetch('/get_institution_reflection/' + encodeURIComponent(_calFeedbackTask.type) + '/' + encodeURIComponent(_calFeedbackTask.id), { credentials: 'same-origin' })
+        .then(r => r.json())
+        .then(res => {
+            if (!_calFeedbackTask || (_calFeedbackTask.type + '_' + _calFeedbackTask.id) !== expectedKey) return;
+            const refl = res && res.success ? res.reflection : null;
+            if (refl) {
+                inputEl.value = refl.text || '';
+                notesEl.value = refl.notes || '';
+                try { localStorage.setItem(_calReflectionCacheKey(_calFeedbackTask.type, _calFeedbackTask.id), JSON.stringify(refl)); } catch (e) {}
+            }
+        })
+        .catch(() => {});
+}
+
+function onCalFeedbackTaskChange(sel) {
+    const val = (sel && sel.value) || '';
+    const idx = val.indexOf(':');
+    if (idx > 0) _setCalFeedbackTask(val.slice(0, idx), val.slice(idx + 1));
+}
+
+function closeCalendarFeedback() {
+    const m = document.getElementById('cal-feedback-modal');
+    if (m) m.classList.add('hidden');
+}
+
+async function saveCalendarFeedback(e) {
+    if (e) e.preventDefault();
+    if (!_calFeedbackTask || !_calFeedbackTask.id) return;
+    const taskType = _calFeedbackTask.type || 'master';
+    const taskId = _calFeedbackTask.id;
+    const text = document.getElementById('cal-reflection-input').value.trim();
+    const notes = document.getElementById('cal-notes-input').value.trim();
+    const sEl = document.getElementById('cal-reflection-status');
+    const btn = document.getElementById('cal-fb-save-btn');
+    const raInput = document.getElementById('ra-file-inst-cal');
+    const hasFile = !!(raInput && raInput.files && raInput.files.length);
+
+    if (!text && !hasFile) {
+        sEl.textContent = 'Please provide reflection text or attach a photo/PDF.';
+        sEl.className = 'text-xs text-red-600 block';
+        sEl.classList.remove('hidden');
+        return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+
+    if (hasFile && !text && window.RA) {
+        const ok = await RA.uploadFrom(raInput, taskType, taskId, 'cal-reflection-status');
+        btn.disabled = false;
+        btn.textContent = 'Save Reflection';
+        if (ok) {
+            closeCalendarFeedback();
+        }
+        return;
+    }
+
+    const payload = { task_type: taskType, task_id: taskId, text: text, notes: notes, date: new Date().toISOString() };
+    try { localStorage.setItem(_calReflectionCacheKey(taskType, taskId), JSON.stringify(payload)); } catch (e) {}
+
+    try {
+        const res = await fetch('/save_institution_reflection', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            sEl.textContent = (data && data.message) || 'Could not save reflection.';
+            sEl.className = 'text-xs text-red-600 block';
+            sEl.classList.remove('hidden');
+            btn.disabled = false;
+            btn.textContent = 'Save Reflection';
+            return;
+        }
+    } catch (err) {
+        sEl.textContent = 'Network error. Please try again.';
+        sEl.className = 'text-xs text-red-600 block';
+        sEl.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Save Reflection';
+        return;
+    }
+
+    if (hasFile && window.RA) {
+        await RA.uploadFrom(raInput, taskType, taskId, 'cal-reflection-status');
+    }
+    if (window.RA) {
+        await RA.uploadVoice('vf-institution-cal', taskType, taskId);
+    }
+    btn.disabled = false;
+    btn.textContent = 'Save Reflection';
+    closeCalendarFeedback();
+}
+
 // Close modal on Escape key press
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
         closeScheduleMeetingModal();
         closeScheduleSgmModal();
         closeMeetingModal();
+        closeCalendarFeedback();
     }
 });
 </script>
+
+<!-- Instant Calendar Feedback Modal -->
+<div id="cal-feedback-modal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[70] hidden p-4"
+     onclick="if(event.target===this)closeCalendarFeedback()">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-sm sm:max-w-lg max-h-[90vh] overflow-y-auto">
+        <div class="p-5 border-b border-gray-100 flex justify-between items-center bg-gray-50 sticky top-0 z-10">
+            <div class="min-w-0 pr-3">
+                <h3 class="font-bold text-gray-900 text-lg">Meeting &amp; Task Feedback</h3>
+                <p class="text-xs text-gray-500 truncate" id="cal-fb-meeting-title">Record institute evaluation</p>
+            </div>
+            <button type="button" onclick="closeCalendarFeedback()" class="text-gray-400 hover:text-gray-600 shrink-0">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+        </div>
+        <form onsubmit="saveCalendarFeedback(event)" class="p-5 space-y-4">
+            <div id="cal-fb-task-picker-wrap" class="hidden">
+                <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Select Task</label>
+                <select id="cal-fb-task-picker" onchange="onCalFeedbackTaskChange(this)"
+                    class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-indigo-500"></select>
+            </div>
+            <div id="cal-fb-no-task" class="hidden rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+                This meeting has no linked task yet. Open the task you want to review in the Tasks tab.
+            </div>
+            <div id="cal-fb-form-fields" class="space-y-4">
+                <div>
+                    <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Institute Reflection * <span class="text-gray-400 font-normal normal-case">(not needed if you attach a file)</span></label>
+                    <textarea id="cal-reflection-input" rows="4" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm placeholder-gray-400" placeholder="Enter institute notes, assessment of mentee progress, or session review..."></textarea>
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1">Administrative Notes (Optional)</label>
+                    <textarea id="cal-notes-input" rows="2" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm placeholder-gray-400" placeholder="Internal tracking notes, follow-up flags..."></textarea>
+                </div>
+                {% with vf_id='vf-institution-cal', vf_form='institution_reflection', vf_map='{"text":"cal-reflection-input","notes":"cal-notes-input"}' %}{% include 'components/ai_voice_feedback.html' %}{% endwith %}
+                {% with ra_id='ra-file-inst-cal' %}{% include 'components/reflection_attachment_field.html' %}{% endwith %}
+            </div>
+            <div id="cal-reflection-status" class="text-xs hidden"></div>
+            <div class="flex items-center justify-between gap-2 pt-3 border-t border-gray-100">
+                <a id="cal-fb-open-tasks" href="{{ url_for('institution_all_tasks') }}" class="text-xs font-medium text-indigo-600 hover:underline">Open in Tasks tab &rarr;</a>
+                <div class="flex gap-2">
+                    <button type="button" onclick="closeCalendarFeedback()" class="px-4 py-2 text-sm text-gray-600 hover:text-gray-800 font-medium">Cancel</button>
+                    <button type="submit" id="cal-fb-save-btn" class="px-5 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition shadow-sm">Save Reflection</button>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>
+{% include 'components/reflection_attachments.html' %}
 {% include 'components/meeting_cancel_js.html' %}
 {% endblock %}

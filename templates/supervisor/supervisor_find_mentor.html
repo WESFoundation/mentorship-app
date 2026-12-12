@@ -1189,7 +1189,17 @@
     }
   }
 
-  document.addEventListener('DOMContentLoaded', loadSupRatings);
+  document.addEventListener('DOMContentLoaded', function () {
+    loadSupRatings();
+    // Lazily pre-warm the first few mentor profiles during browser idle time
+    const warmup = () => {
+      if (typeof window.prefetchUserProfile !== 'function') return;
+      const uids = [...new Set([...document.querySelectorAll('.mentor-row [data-profile-user]')].slice(0, 8).map(el => el.getAttribute('data-profile-user')))].filter(Boolean);
+      uids.forEach((id, idx) => setTimeout(() => window.prefetchUserProfile(id), idx * 120));
+    };
+    if ('requestIdleCallback' in window) requestIdleCallback(warmup, { timeout: 1500 });
+    else setTimeout(warmup, 600);
+  });
 
   let currentPopupMentorUid = null;
   let currentSupRatingSelection = 0;

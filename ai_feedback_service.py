@@ -278,12 +278,19 @@ def _fallback_structure_transcript(transcript: str, schema: dict) -> dict:
     import re
     clean = (transcript or "").strip()
     fields = list(schema["fields"].keys())
-    result = {k: "" for k in fields}
+    result = {k: (None if k in ("rating", "mentor_rating") else "") for k in fields}
+
+    lower = clean.lower()
     if "rating" in result:
-        result["rating"] = 4
+        m_rate = re.search(r"\b(?:my\s+(?:work|task)|satisfaction|rate\s+(?:this|task)|rating(?:\s+is)?)\D{0,15}([1-5])(?:\s*/\s*5|\s+out\s+of\s+5|\s+stars?)?\b", lower)
+        if m_rate:
+            result["rating"] = int(m_rate.group(1))
+    if "mentor_rating" in result:
+        m_mrate = re.search(r"\bmentor(?:\s+(?:support|helpfulness|rating))?\D{0,15}([1-5])(?:\s*/\s*5|\s+out\s+of\s+5|\s+stars?)?\b", lower)
+        if m_mrate:
+            result["mentor_rating"] = int(m_mrate.group(1))
 
     # Try splitting by common spoken section cues
-    lower = clean.lower()
     if "challenges" in result and "nextSteps" in result:
         m_chal = re.search(r"\b(challenges?\s+faced|difficulties|challenges?)\b", lower)
         m_next = re.search(r"\b(next\s+steps?|moving\s+forward)\b", lower)
@@ -309,24 +316,46 @@ def _fallback_structure_transcript(transcript: str, schema: dict) -> dict:
     return result
 
 
+def _clean_structured_fields(res_json: dict, schema: dict) -> dict:
+    cleaned = {}
+    for k in schema["fields"].keys():
+        val = res_json.get(k)
+        if k in ("rating", "mentor_rating"):
+            try:
+                num = int(round(float(val))) if val is not None and str(val).strip() != "" else None
+                cleaned[k] = num if (num is not None and 1 <= num <= 5) else None
+            except (ValueError, TypeError):
+                cleaned[k] = None
+        elif isinstance(val, list):
+            cleaned[k] = " ".join(str(i) for i in val if str(i).strip())
+        elif val is not None:
+            cleaned[k] = str(val).strip()
+        else:
+            cleaned[k] = ""
+    return cleaned
+
+
 def structure_feedback_cloud(transcript: str, form_type: str = "generic", task_title: str = "", task_description: str = "") -> dict:
     """
-    Structures the transcript into form fields using Groq Qwen / Llama or Azure OpenAI / Foundry.
-    Handles different form types: mentee_reflection, mentor_reflection, mentor_rating, institution_reflection, generic.
-    Includes task title and description for contextual understanding if provided.
+    Structures the transcript into form fields using Microsoft Foundry (Azure OpenAI) primarily,
+    with Groq Qwen/Llama and Anthropic fallback.
+    Handles: mentee_reflection, mentor_reflection, mentor_rating, institution_reflection, generic.
     """
     groq_key = get_groq_api_key()
+    azure_key, azure_endpoint, azure_deployment = get_azure_config()
 
     # Form schemas and field specifications
     form_schemas = {
         "mentee_reflection": {
             "fields": {
+                "rating": "Integer 1 to 5 for how satisfied the mentee is with their own work on this task (null if no rating or score is mentioned)",
+                "mentor_rating": "Integer 1 to 5 for how helpful the mentor was on this task (null if mentor rating/helpfulness score is not mentioned)",
                 "text": "Detailed descriptive sentences on what was learned and what went well",
                 "challenges": "Detailed descriptive sentences on difficulties or challenges faced",
                 "nextSteps": "Actionable next steps or recommendations",
                 "extra": "Any additional thoughts or context"
             },
-            "desc": "mentee self-reflection on a mentoring task"
+            "desc": "mentee self-reflection and ratings on a mentoring task"
         },
         "mentor_reflection": {
             "fields": {
@@ -337,7 +366,7 @@ def structure_feedback_cloud(transcript: str, form_type: str = "generic", task_t
         },
         "mentor_rating": {
             "fields": {
-                "rating": "Integer rating between 1 and 5",
+                "rating": "Integer rating between 1 and 5 for the task review (null if not mentioned)",
                 "feedback": "Overall evaluation of task completion and mentee progress",
                 "strengths": "Observed strengths, accomplishments, and areas for improvement"
             },
@@ -352,7 +381,7 @@ def structure_feedback_cloud(transcript: str, form_type: str = "generic", task_t
         },
         "generic": {
             "fields": {
-                "rating": "Integer rating from 1 to 5",
+                "rating": "Integer rating from 1 to 5 (null if not mentioned)",
                 "summary": "Short title, strictly 2-4 words max",
                 "challenges_faced": "Detailed descriptive sentences explaining bottlenecks, issues, or difficulties",
                 "what_went_well": "Detailed descriptive sentences highlighting accomplishments and progress",
@@ -376,6 +405,9 @@ def structure_feedback_cloud(transcript: str, form_type: str = "generic", task_t
         f"You are a concise JSON generator for a mentorship platform. Your role is structuring {schema['desc']}. "
         "Output valid JSON only. Do not wrap in markdown or backticks. Keep 'summary' (if present) strictly 2-4 words, "
         "and make all descriptive fields full, clear, grammatically tidy sentences. "
+        "Whenever the speaker states or implies ratings, stars, or scores out of 5 for their own work/task or for mentor helpfulness/support "
+        "(for example '4 out of 5', '5 stars for my mentor', 'satisfaction 3', 'rate task 4'), ALWAYS extract the exact integer (1-5) into "
+        "'rating' (task/self satisfaction) and 'mentor_rating' (mentor helpfulness) as defined in the requested keys; return null only if not mentioned. "
         "Preserve the speaker's true intent without fabricating facts."
     )
 
@@ -384,76 +416,7 @@ def structure_feedback_cloud(transcript: str, form_type: str = "generic", task_t
 Extract and format into valid JSON with these keys:
 {field_prompt}"""
 
-    if groq_key:
-        payload = {
-            "model": GROQ_LLM_MODEL,
-            "messages": [
-                {"role": "system", "content": system_msg},
-                {"role": "user", "content": user_prompt}
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.1,
-            "max_tokens": 2000
-        }
-
-        req = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {groq_key}",
-                "Content-Type": "application/json",
-                "User-Agent": "WES-Mentorship-CloudAudio/1.0"
-            }
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                content = data["choices"][0]["message"].get("content") or ""
-                tokens = data.get("usage", {})
-                res_json = _parse_llm_json(content)
-        except urllib.error.HTTPError as err:
-            err_msg = err.read().decode(errors="ignore")
-            # If Qwen model name is unavailable in Groq, retry with llama-3.3-70b-versatile
-            if err.code == 404 or "model" in err_msg.lower():
-                payload["model"] = "llama-3.3-70b-versatile"
-                req2 = urllib.request.Request(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Authorization": f"Bearer {groq_key}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "WES-Mentorship-CloudAudio/1.0"
-                    }
-                )
-                with urllib.request.urlopen(req2, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    content = data["choices"][0]["message"].get("content") or ""
-                    tokens = data.get("usage", {})
-                    res_json = _parse_llm_json(content)
-            else:
-                logger.error(f"Groq Chat HTTP error {err.code}: {err_msg}")
-                raise RuntimeError(f"Groq structuring error ({err.code}): {err_msg[:200]}")
-
-        # Clean string/list outputs
-        cleaned = {}
-        for k in schema["fields"].keys():
-            val = res_json.get(k)
-            if k == "rating":
-                try:
-                    cleaned[k] = max(1, min(5, int(val or 4)))
-                except (ValueError, TypeError):
-                    cleaned[k] = 4
-            elif isinstance(val, list):
-                cleaned[k] = " ".join(str(i) for i in val)
-            elif val is not None:
-                cleaned[k] = str(val).strip()
-            else:
-                cleaned[k] = ""
-        cleaned["_tokens"] = tokens
-        return cleaned
-
-    # Fallback to Azure OpenAI / Microsoft Foundry if configured
-    azure_key, azure_endpoint, azure_deployment = get_azure_config()
+    # 1. Primary: Microsoft Foundry / Azure OpenAI (paid Foundry keys take priority when configured)
     if azure_key and azure_endpoint:
         ep = azure_endpoint.rstrip("/")
         if "/chat/completions" in ep:
@@ -500,29 +463,78 @@ Extract and format into valid JSON with these keys:
                     choices = data.get("choices") or []
                     content = (choices[0].get("message") or {}).get("content") if choices else ""
                     res_json = _parse_llm_json(content or "")
-                    break
+                    tokens = data.get("usage", {})
+                    cleaned = _clean_structured_fields(res_json, schema)
+                    cleaned["_tokens"] = tokens
+                    return cleaned
             except Exception as exc:
                 last_err = exc
                 logger.warning(f"Azure structuring attempt failed: {exc}")
 
-        if res_json is None:
+        if not groq_key:
             logger.error(f"Azure structuring exhausted retries ({last_err}); using transcript splitter fallback.")
             return _fallback_structure_transcript(transcript, schema)
 
-        cleaned = {k: str(res_json.get(k, "")).strip() for k in schema["fields"].keys()}
-        if "rating" in cleaned:
-            try:
-                cleaned["rating"] = max(1, min(5, int(res_json.get("rating", 4))))
-            except Exception:
-                cleaned["rating"] = 4
+    # 2. Fallback: Groq Qwen / Llama
+    if groq_key:
+        payload = {
+            "model": GROQ_LLM_MODEL,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_prompt}
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.1,
+            "max_tokens": 2000
+        }
+
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {groq_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "WES-Mentorship-CloudAudio/1.0"
+            }
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                content = data["choices"][0]["message"].get("content") or ""
+                tokens = data.get("usage", {})
+                res_json = _parse_llm_json(content)
+        except urllib.error.HTTPError as err:
+            err_msg = err.read().decode(errors="ignore")
+            if err.code == 404 or "model" in err_msg.lower():
+                payload["model"] = "llama-3.3-70b-versatile"
+                req2 = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "WES-Mentorship-CloudAudio/1.0"
+                    }
+                )
+                with urllib.request.urlopen(req2, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    content = data["choices"][0]["message"].get("content") or ""
+                    tokens = data.get("usage", {})
+                    res_json = _parse_llm_json(content)
+            else:
+                logger.error(f"Groq Chat HTTP error {err.code}: {err_msg}")
+                raise RuntimeError(f"Groq structuring error ({err.code}): {err_msg[:200]}")
+
+        cleaned = _clean_structured_fields(res_json, schema)
+        cleaned["_tokens"] = tokens
         return cleaned
 
-    # Fallback to legacy Claude in ai_service.py if available
+    # 3. Fallback to legacy Claude in ai_service.py if available
     if ANTHROPIC_API_KEY:
         import ai_service
         return ai_service.structure_feedback(transcript, form_type)
 
-    raise ValueError("No LLM API key (GROQ_API_KEY, AZURE_OPENAI_API_KEY, or ANTHROPIC_API_KEY) configured.")
+    raise ValueError("No LLM API key (AZURE_OPENAI_API_KEY, GROQ_API_KEY, or ANTHROPIC_API_KEY) configured.")
 
 
 def queue_worker():
