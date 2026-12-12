@@ -860,7 +860,7 @@
                         <button type="button" onclick="toggleAllEditSgmMentees(false)" class="px-2.5 py-1.5 text-xs font-medium text-gray-600 bg-gray-50 border border-gray-200 rounded-lg hover:bg-gray-100">Clear</button>
                     </div>
                     <div id="edit-sgm-mentees-checklist" class="max-h-44 overflow-y-auto border border-gray-200 rounded-xl p-2 bg-gray-50 space-y-1">
-                        {% for mentee in mentees %}
+                        {% for mentee in (sgm_mentees if sgm_mentees is defined else mentees) %}
                         <label class="edit-sgm-mentee-row flex items-center justify-between p-2 rounded-lg hover:bg-white cursor-pointer transition text-xs border border-transparent hover:border-gray-200" data-name="{{ (mentee.name or '') | lower }}" data-email="{{ (mentee.email or '') | lower }}">
                             <div class="flex items-center gap-2.5">
                                 <input type="checkbox" value="{{ mentee.id }}" onchange="updateEditSgmMenteesCount()" class="edit-sgm-mentee-cb rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4">
@@ -1977,30 +1977,75 @@ function openEditMeetingModal() {
     const editSgmMentorsList = document.getElementById('edit-sgm-mentors-checklist');
     const editSgmMenteesList = document.getElementById('edit-sgm-mentees-checklist');
     const editSgmSection = document.getElementById('edit-sgm-participants-section');
-    
-    if (meeting.is_sgm || (meeting.mentees && meeting.mentees.length > 1) || (meeting.mentors && meeting.mentors.length > 1)) {
+    const editMentorFilter = document.getElementById('edit-sgm-mentor-filter');
+    const editMenteeFilter = document.getElementById('edit-sgm-mentee-filter');
+    if (editMentorFilter) editMentorFilter.value = '';
+    if (editMenteeFilter) editMenteeFilter.value = '';
+    filterEditSgmMentors('');
+    filterEditSgmMentees('');
+    window._editSgmInitialMentorIds = new Set();
+    window._editSgmInitialMenteeIds = new Set();
+
+    const isSgmEdit = !!(meeting.is_sgm || (meeting.mentees && meeting.mentees.length > 1) || (meeting.mentors && meeting.mentors.length > 1));
+    if (isSgmEdit) {
         if (editSgmSection) editSgmSection.classList.remove('hidden');
-        
-        // Populate mentor checkboxes
-        if (editSgmMentorsList && meeting.mentors) {
+
+        // Build complete mentor ID set from mentor_ids, mentors[], and mentor_id
+        if (editSgmMentorsList) {
             const assignedMentorIds = new Set((meeting.mentor_ids || []).map(String));
-            // Also check legacy mentor_id
+            (meeting.mentors || []).forEach(function(m) {
+                if (m && m.id) assignedMentorIds.add(String(m.id));
+            });
             if (meeting.mentor_id) assignedMentorIds.add(String(meeting.mentor_id));
-            
+
+            // Inject any assigned mentor missing from static checklist so saving never drops them
+            const existingMentorCbIds = new Set();
             editSgmMentorsList.querySelectorAll('.edit-sgm-mentor-cb').forEach(function(cb) {
-                cb.checked = assignedMentorIds.has(String(cb.value));
+                existingMentorCbIds.add(String(cb.value));
+                const checked = assignedMentorIds.has(String(cb.value));
+                cb.checked = checked;
+                if (checked) window._editSgmInitialMentorIds.add(String(cb.value));
+            });
+            (meeting.mentors || []).forEach(function(m) {
+                if (!m || !m.id || existingMentorCbIds.has(String(m.id))) return;
+                const row = document.createElement('label');
+                row.className = 'edit-sgm-mentor-row flex items-center justify-between p-1.5 rounded-lg hover:bg-white cursor-pointer transition text-xs border border-transparent hover:border-gray-200';
+                row.dataset.name = (m.name || '').toLowerCase();
+                row.dataset.email = (m.email || '').toLowerCase();
+                row.innerHTML = `<div class="flex items-center gap-2.5"><input type="checkbox" value="${m.id}" data-mentor-name="${m.name || ''}" onchange="updateEditSgmMentorsCount()" class="edit-sgm-mentor-cb rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4" checked><div><p class="font-semibold text-gray-800">${m.name || 'Mentor'}</p><p class="text-[11px] text-gray-500">${m.email || ''}</p></div></div>`;
+                editSgmMentorsList.appendChild(row);
+                window._editSgmInitialMentorIds.add(String(m.id));
             });
             updateEditSgmMentorsCount();
         }
-        
-        // Populate mentee checkboxes
-        if (editSgmMenteesList && meeting.mentees) {
+
+        // Build complete mentee ID set from mentee_ids, mentees[], and mentee_id
+        if (editSgmMenteesList) {
             const assignedMenteeIds = new Set((meeting.mentee_ids || []).map(String));
-            // Also check legacy mentee_id
-            if (meeting.mentee_id) assignedMenteeIds.add(String(meeting.mentee_id));
-            
+            (meeting.mentees || []).forEach(function(m) {
+                if (m && m.id) assignedMenteeIds.add(String(m.id));
+            });
+            if (meeting.mentee_id && (!meeting.mentees || meeting.mentees.length === 0)) {
+                assignedMenteeIds.add(String(meeting.mentee_id));
+            }
+
+            // Inject any assigned mentee missing from static checklist so saving never drops them
+            const existingMenteeCbIds = new Set();
             editSgmMenteesList.querySelectorAll('.edit-sgm-mentee-cb').forEach(function(cb) {
-                cb.checked = assignedMenteeIds.has(String(cb.value));
+                existingMenteeCbIds.add(String(cb.value));
+                const checked = assignedMenteeIds.has(String(cb.value));
+                cb.checked = checked;
+                if (checked) window._editSgmInitialMenteeIds.add(String(cb.value));
+            });
+            (meeting.mentees || []).forEach(function(m) {
+                if (!m || !m.id || existingMenteeCbIds.has(String(m.id))) return;
+                const row = document.createElement('label');
+                row.className = 'edit-sgm-mentee-row flex items-center justify-between p-2 rounded-lg hover:bg-white cursor-pointer transition text-xs border border-transparent hover:border-gray-200';
+                row.dataset.name = (m.name || '').toLowerCase();
+                row.dataset.email = (m.email || '').toLowerCase();
+                row.innerHTML = `<div class="flex items-center gap-2.5"><input type="checkbox" value="${m.id}" onchange="updateEditSgmMenteesCount()" class="edit-sgm-mentee-cb rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4" checked><div><p class="font-semibold text-gray-800">${m.name || 'Mentee'}</p><p class="text-[11px] text-gray-500">${m.email || ''}</p></div></div>`;
+                editSgmMenteesList.appendChild(row);
+                window._editSgmInitialMenteeIds.add(String(m.id));
             });
             updateEditSgmMenteesCount();
         }
@@ -2139,33 +2184,52 @@ document.getElementById('editMeetingForm').addEventListener('submit', function(e
         meetLink = 'https://teams.live.com/meet/create';
     }
 
+    var editSgmSec = document.getElementById('edit-sgm-participants-section');
+    var isSgmVisible = editSgmSec && !editSgmSec.classList.contains('hidden');
+    var mentorIds = isSgmVisible ? Array.from(document.querySelectorAll('#edit-sgm-mentors-checklist .edit-sgm-mentor-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); }) : [];
+    var menteeIds = isSgmVisible ? Array.from(document.querySelectorAll('#edit-sgm-mentees-checklist .edit-sgm-mentee-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); }) : [];
+    if (isSgmVisible && mentorIds.length === 0) {
+        showEditStatus('Please select at least one mentor for this SGM session.', 'error');
+        return;
+    }
+    if (isSgmVisible && menteeIds.length === 0) {
+        showEditStatus('Please select at least one mentee for this SGM session.', 'error');
+        return;
+    }
+    var mentorIdStrSet = new Set(mentorIds.map(String));
+    var menteeIdStrSet = new Set(menteeIds.map(String));
+    var removedMentorIds = isSgmVisible ? Array.from(window._editSgmInitialMentorIds || []).filter(function(id) { return !mentorIdStrSet.has(id); }).map(function(id) { return parseInt(id, 10); }) : [];
+    var removedMenteeIds = isSgmVisible ? Array.from(window._editSgmInitialMenteeIds || []).filter(function(id) { return !menteeIdStrSet.has(id); }).map(function(id) { return parseInt(id, 10); }) : [];
+
     var submitBtn = document.getElementById('edit-submit');
     submitBtn.disabled = true;
     submitBtn.innerHTML = '<svg class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg> Saving...';
 
-    // Collect SGM participant data
-    var mentorIds = Array.from(document.querySelectorAll('#edit-sgm-mentors-checklist .edit-sgm-mentor-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); });
-    var menteeIds = Array.from(document.querySelectorAll('#edit-sgm-mentees-checklist .edit-sgm-mentee-cb:checked')).map(function(cb) { return parseInt(cb.value, 10); });
+    var payload = {
+        meeting_id: meetingId,
+        mentor_id: mentorId,
+        mentee_id: menteeId,
+        title: title,
+        description: description,
+        date: date,
+        start_time: startTime,
+        duration: duration,
+        platform: platform,
+        meet_link: meetLink,
+        timezone: timezone,
+        include_institutions: document.getElementById('edit-include-institutions').checked
+    };
+    if (isSgmVisible) {
+        payload.mentor_ids = mentorIds;
+        payload.mentee_ids = menteeIds;
+        payload.removed_mentor_ids = removedMentorIds;
+        payload.removed_mentee_ids = removedMenteeIds;
+    }
 
     fetch('/update_meeting_ajax', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            meeting_id: meetingId,
-            mentor_id: mentorId,
-            mentee_id: menteeId,
-            title: title,
-            description: description,
-            date: date,
-            start_time: startTime,
-            duration: duration,
-            platform: platform,
-            meet_link: meetLink,
-            timezone: timezone,
-            include_institutions: document.getElementById('edit-include-institutions').checked,
-            mentor_ids: mentorIds,
-            mentee_ids: menteeIds
-        })
+        body: JSON.stringify(payload)
     })
     .then(async function(r) {
         var data;

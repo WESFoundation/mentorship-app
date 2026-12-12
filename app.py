@@ -10451,6 +10451,8 @@ def supervisor_calendar():
             "mentor_email": mentor_email_display,
             "mentors": mentors_list_arr,
             "mentees": mentees_list_arr,
+            "mentor_ids": [m["id"] for m in mentors_list_arr],
+            "mentee_ids": [m["id"] for m in mentees_list_arr],
             "is_sgm": is_sgm_meeting,
             "type": tinfo["label"],
             "meeting_type": tinfo["type"],
@@ -16226,6 +16228,8 @@ def institution_calendar():
             "mentor_email": mentor_email_display,
             "mentors": mentors_list_arr,
             "mentees": mentees_list_arr,
+            "mentor_ids": [m["id"] for m in mentors_list_arr],
+            "mentee_ids": [m["id"] for m in mentees_list_arr],
             "is_sgm": is_sgm_meeting,
             "type": tinfo["label"],
             "meeting_type": tinfo["type"],
@@ -16357,6 +16361,28 @@ def institution_calendar():
             m.display_institution, _ = _resolve_user_inst(m)
     sgm_mentors.sort(key=lambda u: (u.name or "").lower())
 
+    # SGM mentees: include any mentee already attached to existing SGM meetings
+    # (so editing an old session never silently drops an external/unpaired mentee).
+    sgm_mentee_ids = set(existing_mentees_dict.keys())
+    try:
+        for _cm in calendar_meetings:
+            _pi = all_pdata.get(_cm.get("id")) or {}
+            for _eid in (_pi.get("mentee_ids") or []) + ([_pi["mentee_id"]] if _pi.get("mentee_id") else []):
+                try:
+                    sgm_mentee_ids.add(int(_eid))
+                except (ValueError, TypeError):
+                    pass
+    except Exception as _e:
+        app.logger.warning(f"SGM mentee list fallback: {_e}")
+    sgm_mentees = User.query.filter(User.user_type == "2", User.id.in_(sgm_mentee_ids)).all() if sgm_mentee_ids else []
+    for m in sgm_mentees:
+        pre = existing_mentees_dict.get(m.id)
+        if pre is not None and hasattr(pre, "display_institution"):
+            m.display_institution = pre.display_institution
+        else:
+            m.display_institution, _ = _resolve_user_inst(m)
+    sgm_mentees.sort(key=lambda u: (u.name or "").lower())
+
     cleaned_mentee_to_mentors = {
         m_id: [mid for mid in mids if mid in valid_mentor_id_strs]
         for m_id, mids in mentee_to_mentors.items()
@@ -16374,6 +16400,7 @@ def institution_calendar():
         meetings=calendar_meetings,
         mentors=dropdown_mentors,
         sgm_mentors=sgm_mentors,
+        sgm_mentees=sgm_mentees,
         mentees=dropdown_mentees,
         direct_mentor_ids=[str(mid) for mid in direct_mentor_ids],
         direct_mentee_ids=[str(mid) for mid in direct_mentee_ids],
@@ -20912,6 +20939,107 @@ def sgm_review_invitee(meeting_id, mentee_id):
                     "requested_count": len(requested)})
 
 
+def _parse_id_list(raw):
+    """Parse list or int of positive user IDs, preserving order without duplicates."""
+    if raw is None:
+        return []
+    if isinstance(raw, int):
+        raw = [raw]
+    out = []
+    for item in raw:
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in out:
+            out.append(val)
+    return out
+
+
+def _sync_sgm_meeting_state(meeting, participants, clean_desc=None):
+    """Keep SGM names, shared PersonalTask, per-mentee tasks, and roster summary lines synced."""
+    import re
+    is_sgm = bool(
+        (getattr(meeting, "meeting_type", None) or "").lower() == "sgm"
+        or participants.get("is_sgm")
+        or participants.get("mentee_ids")
+    )
+    if not is_sgm:
+        return clean_desc if clean_desc is not None else _clean_meeting_description(meeting.meeting_description)
+
+    mentor_ids = _parse_id_list(participants.get("mentor_ids") or ([participants["mentor_id"]] if participants.get("mentor_id") else []))
+    mentee_ids = _parse_id_list(participants.get("mentee_ids") or ([participants["mentee_id"]] if participants.get("mentee_id") else []))
+    all_uids = set(mentor_ids) | set(mentee_ids)
+    users_map = {u.id: u for u in User.query.filter(User.id.in_(all_uids)).all()} if all_uids else {}
+
+    if mentor_ids:
+        participants["mentor_ids"] = mentor_ids
+        participants["mentor_names"] = [users_map[i].name for i in mentor_ids if i in users_map]
+        if participants.get("mentor_id") not in mentor_ids:
+            participants["mentor_id"] = mentor_ids[0]
+        if participants.get("mentor_id") in users_map:
+            participants["mentor_name"] = users_map[participants["mentor_id"]].name
+
+    if mentee_ids:
+        participants["mentee_ids"] = mentee_ids
+        participants["mentee_names"] = [users_map[i].name for i in mentee_ids if i in users_map]
+        if participants.get("mentee_id") and participants["mentee_id"] not in mentee_ids:
+            participants["mentee_id"] = mentee_ids[0]
+
+    # Sync shared SGM PersonalTask row (used across Mentee/Mentor/Institution task tabs)
+    shared_sgm_task = PersonalTask.query.filter_by(sgm_meeting_id=meeting.id).first()
+    if shared_sgm_task:
+        if mentor_ids:
+            shared_sgm_task.sgm_mentor_ids = "," + ",".join(str(i) for i in mentor_ids) + ","
+        if mentee_ids:
+            shared_sgm_task.sgm_mentee_ids = "," + ",".join(str(i) for i in mentee_ids) + ","
+            if shared_sgm_task.mentee_id not in mentee_ids:
+                shared_sgm_task.mentee_id = mentee_ids[0]
+
+    # Create individual Learning & Feedback PersonalTask for any newly added SGM mentee
+    task_ids = _parse_id_list(participants.get("task_ids") or [])
+    if mentee_ids:
+        existing_task_mentees = set()
+        if task_ids:
+            for pt in PersonalTask.query.filter(PersonalTask.id.in_(task_ids)).all():
+                if pt.mentee_id:
+                    existing_task_mentees.add(pt.mentee_id)
+        primary_mentor_id = mentor_ids[0] if mentor_ids else participants.get("mentor_id")
+        mentor_names_str = ", ".join(participants.get("mentor_names") or []) or "Mentor"
+        task_due = (meeting.meeting_date + timedelta(days=3)) if meeting.meeting_date else (datetime.utcnow().date() + timedelta(days=3))
+        date_label = meeting.meeting_date.strftime("%B %d, %Y") if meeting.meeting_date else ""
+        for eid in mentee_ids:
+            if eid not in existing_task_mentees and eid in users_map and primary_mentor_id and primary_mentor_id in users_map:
+                pt = PersonalTask(
+                    mentee_id=eid,
+                    mentor_id=primary_mentor_id,
+                    title=f"Learning & Feedback: {meeting.meeting_title}",
+                    description=f"Reflect on discussion, summarize key learnings, and provide feedback for the SGM session held on {date_label} with mentor(s): {mentor_names_str}.",
+                    due_date=datetime.combine(task_due, datetime.max.time().replace(microsecond=0)),
+                    priority="medium",
+                    status="pending",
+                    progress=0,
+                    created_date=datetime.utcnow()
+                )
+                db.session.add(pt)
+                db.session.flush()
+                task_ids.append(pt.id)
+        if task_ids:
+            participants["task_ids"] = task_ids
+
+    desc_text = clean_desc if clean_desc is not None else _clean_meeting_description(meeting.meeting_description)
+    if desc_text:
+        if mentor_ids and participants.get("mentor_names"):
+            m_line = f"Mentors ({len(mentor_ids)}): " + ", ".join(participants["mentor_names"])
+            desc_text = re.sub(r"^Mentors\s*\(\d+\):.*$", m_line, desc_text, flags=re.MULTILINE)
+            desc_text = re.sub(r"^Mentors:.*$", "Mentors: " + ", ".join(participants["mentor_names"]), desc_text, flags=re.MULTILINE)
+        if mentee_ids and participants.get("mentee_names"):
+            e_line = f"Mentees ({len(mentee_ids)}): " + ", ".join(participants["mentee_names"])
+            desc_text = re.sub(r"^Mentees\s*\(\d+\):.*$", e_line, desc_text, flags=re.MULTILINE)
+            desc_text = re.sub(r"^Mentees:.*$", "Mentees: " + ", ".join(participants["mentee_names"]), desc_text, flags=re.MULTILINE)
+    return desc_text
+
+
 @app.route("/remove_meeting_participant", methods=["POST"])
 def remove_meeting_participant():
     """Take one mentor or mentee out of an upcoming (SGM / group) meeting.
@@ -20967,10 +21095,16 @@ def remove_meeting_participant():
     remaining = [i for i in current if i != target_id]
     participants[id_key] = remaining
     participants[single_key] = remaining[0]
+    removed_key = "removed_mentor_ids" if role == "mentor" else "removed_mentee_ids"
+    removed_list = _parse_id_list(participants.get(removed_key) or [])
+    if target_id not in removed_list:
+        removed_list.append(target_id)
+    participants[removed_key] = removed_list
     removed_user = db.session.get(User, target_id)
 
     try:
-        meeting.meeting_description = _embed_participants_in_description(meeting.meeting_description, participants)
+        synced_desc = _sync_sgm_meeting_state(meeting, participants)
+        meeting.meeting_description = _embed_participants_in_description(synced_desc, participants)
         # The meeting row itself points at one mentor/mentee: keep it on someone who is still in.
         if role == "mentor" and meeting.requested_to_id == target_id:
             meeting.requested_to_id = remaining[0]
@@ -21125,29 +21259,60 @@ def update_meeting_ajax():
             except (ValueError, TypeError):
                 pass
 
-        # Handle SGM multi-participant data
-        if incoming_mentor_ids:
-            participants["mentor_ids"] = [int(mid) for mid in incoming_mentor_ids if mid]
-        if incoming_mentee_ids:
-            merged_mentee_ids = []
-            # The edit form submits the complete checked list, so it replaces the old one
-            # (unchecking a mentee removes them). Only when "replace_participants" is
-            # explicitly false do we merge with the existing participants.
-            existing_ids = []
-            if data.get("replace_participants") is False:
-                existing_ids = list(participants.get("mentee_ids") or [])
-                if not existing_ids and participants.get("mentee_id"):
-                    existing_ids = [participants["mentee_id"]]
-            for mid in existing_ids + list(incoming_mentee_ids):
-                try:
-                    mid = int(mid)
-                except (ValueError, TypeError):
-                    continue
-                if mid and mid not in merged_mentee_ids:
-                    merged_mentee_ids.append(mid)
-            participants["mentee_ids"] = merged_mentee_ids
-            if merged_mentee_ids and participants.get("mentee_id") not in merged_mentee_ids:
-                participants["mentee_id"] = merged_mentee_ids[0]  # old primary mentee was unchecked
+        # Handle SGM multi-participant data safely (never wipe existing participants on partial/UI glitches)
+        if incoming_mentor_ids or ("removed_mentor_ids" in data):
+            incoming_m = _parse_id_list(incoming_mentor_ids)
+            existing_m = _parse_id_list(
+                participants.get("mentor_ids")
+                or ([participants["mentor_id"]] if participants.get("mentor_id") else [])
+            )
+            if "removed_mentor_ids" in data:
+                removed_m = set(_parse_id_list(data.get("removed_mentor_ids")))
+                kept_m = [mid for mid in existing_m if mid not in removed_m]
+                merged_mentor_ids = _parse_id_list(kept_m + incoming_m)
+                prev_removed_m = set(_parse_id_list(participants.get("removed_mentor_ids")))
+                prev_removed_m.update(removed_m)
+                prev_removed_m.difference_update(merged_mentor_ids)
+                if prev_removed_m:
+                    participants["removed_mentor_ids"] = sorted(prev_removed_m)
+                else:
+                    participants.pop("removed_mentor_ids", None)
+            elif data.get("replace_participants") is True:
+                merged_mentor_ids = incoming_m
+            else:
+                merged_mentor_ids = _parse_id_list(existing_m + incoming_m)
+
+            if merged_mentor_ids:
+                participants["mentor_ids"] = merged_mentor_ids
+                if participants.get("mentor_id") not in merged_mentor_ids:
+                    participants["mentor_id"] = merged_mentor_ids[0]
+
+        if incoming_mentee_ids or ("removed_mentee_ids" in data):
+            incoming_e = _parse_id_list(incoming_mentee_ids)
+            existing_e = _parse_id_list(
+                participants.get("mentee_ids")
+                or ([participants["mentee_id"]] if participants.get("mentee_id") else [])
+            )
+            if "removed_mentee_ids" in data:
+                removed_e = set(_parse_id_list(data.get("removed_mentee_ids")))
+                kept_e = [eid for eid in existing_e if eid not in removed_e]
+                merged_mentee_ids = _parse_id_list(kept_e + incoming_e)
+                prev_removed_e = set(_parse_id_list(participants.get("removed_mentee_ids")))
+                prev_removed_e.update(removed_e)
+                prev_removed_e.difference_update(merged_mentee_ids)
+                if prev_removed_e:
+                    participants["removed_mentee_ids"] = sorted(prev_removed_e)
+                else:
+                    participants.pop("removed_mentee_ids", None)
+            elif data.get("replace_participants") is True:
+                merged_mentee_ids = incoming_e
+            else:
+                merged_mentee_ids = _parse_id_list(existing_e + incoming_e)
+
+            if merged_mentee_ids:
+                participants["mentee_ids"] = merged_mentee_ids
+                if participants.get("mentee_id") and participants.get("mentee_id") not in merged_mentee_ids:
+                    participants["mentee_id"] = merged_mentee_ids[0]
 
         if not participants.get("mentee_id") or not participants.get("mentor_id"):
             m_mentor, m_mentee, m_info = _resolve_meeting_participants(meeting)
@@ -21156,12 +21321,11 @@ def update_meeting_ajax():
             if m_mentor and not participants.get("mentor_id"):
                 participants["mentor_id"] = m_mentor.id
 
-        if participants.get("mentee_id") or participants.get("mentor_id"):
-            _save_meeting_participants(meeting.id, participants)
-
-        # Update description while keeping embedded participant tag
+        # Update description, sync SGM names/tasks, and persist embedded participant metadata
         new_desc = description if description else _clean_meeting_description(meeting.meeting_description)
+        new_desc = _sync_sgm_meeting_state(meeting, participants, clean_desc=new_desc)
         meeting.meeting_description = _embed_meeting_participants(new_desc, participants)
+        _invalidate_meeting_participants_cache()
 
         # Collect all attendee emails
         attendee_emails = []
