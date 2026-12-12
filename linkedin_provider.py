@@ -128,11 +128,18 @@ def _fetch_mock(url):
 PROVIDERS = {"peopledatalabs": _fetch_peopledatalabs, "mock": _fetch_mock}
 
 
+def public_fetch_enabled():
+    """Reading the member's public page is on unless LINKEDIN_PUBLIC_FETCH=0."""
+    return (os.environ.get("LINKEDIN_PUBLIC_FETCH") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def status():
     """(ready, reason) - why the URL lookup can or cannot run on this server."""
     name = (os.environ.get("LINKEDIN_PROVIDER") or "").strip().lower()
     if not name:
-        return False, "LINKEDIN_PROVIDER is not set (use 'peopledatalabs')"
+        if public_fetch_enabled():
+            return True, "public profile page (no paid provider set)"
+        return False, "LINKEDIN_PROVIDER is not set (use 'peopledatalabs') and LINKEDIN_PUBLIC_FETCH=0"
     if name not in PROVIDERS:
         return False, f"LINKEDIN_PROVIDER '{name}' is unknown (use one of: {', '.join(sorted(PROVIDERS))})"
     if name != "mock" and not (os.environ.get("LINKEDIN_API_KEY") or "").strip():
@@ -146,9 +153,16 @@ def is_configured():
 
 def fetch_profile(url):
     name = (os.environ.get("LINKEDIN_PROVIDER") or "").strip().lower()
-    if name not in PROVIDERS:
-        raise LinkedInError("Filling from a LinkedIn link isn't set up on this server yet.", 503)
-    return PROVIDERS[name](normalize_url(url))
+    if name in PROVIDERS and status()[0]:
+        try:
+            return PROVIDERS[name](normalize_url(url))
+        except LinkedInError as err:
+            if err.status != 404 or name == "mock" or not public_fetch_enabled():
+                raise
+    if public_fetch_enabled():
+        import linkedin_public
+        return linkedin_public.fetch_public(url)
+    raise LinkedInError("Filling from a LinkedIn link isn't set up on this server yet.", 503)
 
 
 # ------------------------------------------------------------------- mapping

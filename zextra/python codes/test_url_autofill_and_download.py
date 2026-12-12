@@ -85,7 +85,9 @@ check("mentee gets mentee fields", r.status_code == 200 and "current_role" in r.
 r = mc.post(URL, json={"url": "https://www.linkedin.com/in/not-found", "own_profile": True})
 check("unknown profile is a clean 404", r.status_code == 404, r.get_json())
 os.environ["LINKEDIN_PROVIDER"] = ""
+os.environ["LINKEDIN_PUBLIC_FETCH"] = "0"   # public-page reading off: nothing can answer the link
 r = mc.post(URL, json=good)
+os.environ.pop("LINKEDIN_PUBLIC_FETCH", None)
 check("unconfigured server says so (503)", r.status_code == 503 and "PDF" in r.get_json()["message"], r.get_json())
 os.environ["LINKEDIN_PROVIDER"] = "peopledatalabs"
 os.environ.pop("LINKEDIN_API_KEY", None)

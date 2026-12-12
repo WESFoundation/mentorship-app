@@ -965,6 +965,22 @@
                 </a>
 
                 {% endif %}
+
+                <!-- Bug report / feedback: visible to everyone -->
+                <div class="mt-3 pt-3 border-t border-white/10">
+                    {% if session.get('user_type') == '0' %}
+                    <a href="{{ url_for('supervisor_feedback_reports') }}"
+                        class="sidebar-nav-item {% if request.endpoint == 'supervisor_feedback_reports' %}active{% endif %}">
+                        <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 10h.01M12 10h.01M16 10h.01M21 12c0 4.418-4.03 8-9 8a9.86 9.86 0 01-4-.83L3 20l1.3-3.9C3.48 14.9 3 13.5 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/></svg>
+                        Bug reports &amp; feedback
+                        {% if feedback_new_count %}<span class="ml-auto inline-flex items-center justify-center min-w-[1.4rem] h-5 px-1.5 rounded-full bg-rose-500 text-white text-xs font-bold">{{ feedback_new_count }}</span>{% endif %}
+                    </a>
+                    {% endif %}
+                    <button type="button" onclick="openFeedbackReport()" class="sidebar-nav-item w-full text-left" id="sidebarFeedbackBtn">
+                        <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+                        Report a bug / Give feedback
+                    </button>
+                </div>
             </div>
         </aside>
 
@@ -2225,6 +2241,7 @@
         w.addEventListener('input', sync); p.addEventListener('input', sync); sync();
     });
     </script>
+    {% include 'components/feedback_widget.html' %}
 </body>
 
 </html>

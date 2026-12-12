@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import from LinkedIn</title>
+<style>
+  :root { --bg:#f1f5f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --brand:#0284c7; --ok:#059669; --warn:#d97706; --bad:#dc2626; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f172a; --card:#1e293b; --ink:#f1f5f9; --muted:#94a3b8; --line:#334155; } }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:24px 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:20px; }
+  h1 { font-size:20px; margin:0 0 4px; } p { margin:6px 0; color:var(--muted); }
+  button { background:var(--brand); color:#fff; border:0; border-radius:10px; padding:10px 18px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; } .ghost { background:transparent; color:var(--brand); border:1px solid var(--line); }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:6px 14px; margin:12px 0; } dt { color:var(--muted); font-size:13px; } dd { margin:0; word-break:break-word; }
+  .msg { margin-top:12px; font-weight:600; } label { display:flex; gap:8px; align-items:flex-start; margin:12px 0; color:var(--ink); }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>Import from your LinkedIn tab</h1>
+    <p id="wait">Waiting for your LinkedIn tab&hellip; On your own LinkedIn profile page, click the <b>Send to Mentor Connect</b> bookmark.</p>
+    <div id="got" hidden>
+      <p>Received your profile page (<span id="size"></span> characters). Nothing has been saved or stored.</p>
+      <label><input type="checkbox" id="own"> <span>This is my own LinkedIn profile and I want to use it to fill in my profile.</span></label>
+      <button id="go" disabled>Read my details</button>
+      <div id="preview" hidden>
+        <p>We found these details. You can still edit everything before saving.</p>
+        <dl id="list"></dl>
+        <button id="apply">Fill my profile form</button>
+        <button class="ghost" id="cancel" type="button">Cancel</button>
+      </div>
+    </div>
+    <p class="msg" id="msg" role="status"></p>
+  </div>
+</main>
+<script>
+(function () {
+  var EDIT_URL = {{ edit_url|tojson }};
+  var received = null, fields = null;
+  var $ = function (id) { return document.getElementById(id); };
+  function say(t, c) { $('msg').textContent = t; $('msg').style.color = c || ''; }
+  window.addEventListener('message', function (e) {
+    // Only a LinkedIn page may hand us text.
+    if (!/^https:\/\/([a-z0-9-]+\.)?linkedin\.com$/.test(e.origin)) return;
+    var d = e.data;
+    if (!d || d.type !== 'li-profile-text' || typeof d.text !== 'string' || received) return;
+    received = d.text.slice(0, 400000);
+    $('size').textContent = received.length.toLocaleString();
+    $('wait').hidden = true; $('got').hidden = false;
+    try { e.source.postMessage({ type: 'li-received' }, e.origin); } catch (x) {}
+  });
+  $('own').addEventListener('change', function () { $('go').disabled = !$('own').checked; });
+  $('go').addEventListener('click', function () {
+    $('go').disabled = true; say('Reading…', '');
+    fetch('/ai/profile_from_linkedin_page', { method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: received, own_profile: true }) })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res.success) { say(res.message || 'Could not read that page.', 'var(--bad)'); $('go').disabled = false; return; }
+        fields = res.fields; say('', '');
+        var dl = $('list'); dl.innerHTML = '';
+        Object.keys(fields).forEach(function (k) {
+          var dt = document.createElement('dt'), dd = document.createElement('dd');
+          dt.textContent = k.replace(/_/g, ' '); dd.textContent = fields[k]; dl.appendChild(dt); dl.appendChild(dd);
+        });
+        $('preview').hidden = false;
+      })
+      .catch(function () { say('Request failed. Check your connection.', 'var(--bad)'); $('go').disabled = false; });
+  });
+  $('apply').addEventListener('click', function () {
+    try { sessionStorage.setItem('li_pending', JSON.stringify(fields)); } catch (e) {}
+    location.href = EDIT_URL;
+  });
+  $('cancel').addEventListener('click', function () { received = null; location.href = EDIT_URL; });
+})();
+</script>
+</body>
+</html>

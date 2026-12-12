@@ -1,0 +1,200 @@
+{# Always-visible "Report a bug / Share feedback" box: a floating button on every page (sign-in page included)
+   plus window.openFeedbackReport(kind) for menu items. Self-contained: no framework needed.
+   Send to POST /feedback_report; admins read them at /supervisor/feedback_reports. #}
+<style>
+  #fb-fab { position: fixed; right: 18px; bottom: 18px; z-index: 9990; display: inline-flex; align-items: center; gap: 8px;
+    padding: 12px 18px; border: 0; border-radius: 999px; cursor: pointer; font: 600 14px/1 system-ui, sans-serif; color: #fff;
+    background: linear-gradient(135deg, #2563eb, #7c3aed); box-shadow: 0 8px 24px rgba(37, 99, 235, .45); transition: transform .15s, box-shadow .15s; }
+  #fb-fab:hover { transform: translateY(-2px); box-shadow: 0 12px 28px rgba(37, 99, 235, .55); }
+  #fb-fab:focus-visible, .fb-chip:focus-within, #fb-modal button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+  #fb-fab svg { width: 20px; height: 20px; }
+  @media (max-width: 520px) { #fb-fab { padding: 13px; right: 14px; bottom: 14px; } #fb-fab .fb-fab-text { display: none; } }
+  #fb-modal { --fb-bg: #fff; --fb-ink: #0f172a; --fb-muted: #64748b; --fb-line: #e2e8f0; --fb-soft: #f1f5f9; --fb-brand: #2563eb; --fb-bad: #dc2626; --fb-ok: #059669;
+    position: fixed; inset: 0; z-index: 10001; display: none; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, .55); font-family: system-ui, sans-serif; }
+  #fb-modal.fb-open { display: flex; }
+  @media (prefers-color-scheme: dark) { #fb-modal { --fb-bg: #1e293b; --fb-ink: #f1f5f9; --fb-muted: #94a3b8; --fb-line: #334155; --fb-soft: #0f172a; } }
+  #fb-modal .fb-card { width: 100%; max-width: 520px; max-height: 92vh; overflow-y: auto; background: var(--fb-bg); color: var(--fb-ink); border-radius: 20px; padding: 22px; box-shadow: 0 25px 60px rgba(0, 0, 0, .35); }
+  #fb-modal h2 { margin: 0; font-size: 20px; } #fb-modal .fb-sub { margin: 4px 0 14px; color: var(--fb-muted); font-size: 14px; }
+  #fb-modal .fb-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  #fb-modal .fb-x { background: none; border: 0; font-size: 26px; line-height: 1; color: var(--fb-muted); cursor: pointer; }
+  .fb-kinds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
+  .fb-chip { position: relative; } .fb-chip input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
+  .fb-chip span { display: block; text-align: center; padding: 10px 4px; border: 2px solid var(--fb-line); border-radius: 12px; font-size: 13px; font-weight: 600; background: var(--fb-soft); }
+  .fb-chip span b { display: block; font-size: 22px; font-weight: 400; margin-bottom: 2px; }
+  .fb-chip input:checked + span { border-color: var(--fb-brand); background: rgba(37, 99, 235, .1); color: var(--fb-brand); }
+  #fb-modal textarea, #fb-modal input[type=email] { width: 100%; box-sizing: border-box; border: 1px solid var(--fb-line); border-radius: 12px; padding: 11px 12px; font: 15px/1.45 system-ui, sans-serif; background: var(--fb-soft); color: var(--fb-ink); }
+  #fb-modal textarea { min-height: 110px; resize: vertical; } #fb-modal label.fb-l { display: block; margin: 12px 0 6px; font-size: 13px; font-weight: 600; }
+  .fb-voice { margin-top: 12px; padding: 12px; border: 1px dashed var(--fb-line); border-radius: 14px; background: var(--fb-soft); }
+  .fb-btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--fb-line); background: var(--fb-bg); color: var(--fb-ink); font: 600 14px system-ui, sans-serif; cursor: pointer; }
+  .fb-btn.fb-primary { background: var(--fb-brand); border-color: var(--fb-brand); color: #fff; } .fb-btn.fb-rec { background: #dc2626; border-color: #dc2626; color: #fff; }
+  .fb-btn:disabled { opacity: .55; cursor: default; }
+  .fb-pulse { width: 10px; height: 10px; border-radius: 50%; background: #fff; animation: fbp 1s infinite; } @keyframes fbp { 50% { opacity: .25; } }
+  #fb-modal audio { width: 100%; margin-top: 10px; } .fb-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .fb-note { font-size: 12px; color: var(--fb-muted); margin: 8px 0 0; } .fb-err { color: var(--fb-bad); font-size: 14px; margin-top: 10px; font-weight: 600; }
+  .fb-check { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; font-size: 13px; color: var(--fb-muted); }
+  .fb-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+  .fb-done { text-align: center; padding: 18px 6px; } .fb-done .fb-big { font-size: 48px; } .fb-hp { position: absolute; left: -9999px; height: 0; overflow: hidden; }
+</style>
+
+<button type="button" id="fb-fab" aria-haspopup="dialog" aria-label="Report a bug or share feedback" title="Found a problem or have an idea? Tell us!">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>
+  <span class="fb-fab-text">Feedback</span>
+</button>
+
+<div id="fb-modal" role="dialog" aria-modal="true" aria-labelledby="fb-title" data-anon="{{ '0' if session.get('email') else '1' }}">
+  <div class="fb-card">
+    <div id="fb-form-view">
+      <div class="fb-head">
+        <div><h2 id="fb-title">We&rsquo;d love to hear from you</h2>
+          <p class="fb-sub">Something broken, confusing, or just great? Tell us in your own words &mdash; it takes under a minute.</p></div>
+        <button type="button" class="fb-x" id="fb-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="fb-kinds" role="radiogroup" aria-label="What is this about?">
+        <label class="fb-chip"><input type="radio" name="fb-kind" value="bug" checked><span><b>&#128030;</b>Bug</span></label>
+        <label class="fb-chip"><input type="radio" name="fb-kind" value="idea"><span><b>&#128161;</b>Idea</span></label>
+        <label class="fb-chip"><input type="radio" name="fb-kind" value="praise"><span><b>&#10084;&#65039;</b>Praise</span></label>
+        <label class="fb-chip"><input type="radio" name="fb-kind" value="other"><span><b>&#128172;</b>Other</span></label>
+      </div>
+      <label class="fb-l" for="fb-message">What happened, or what is on your mind?</label>
+      <textarea id="fb-message" maxlength="4000" placeholder="e.g. When I tap &lsquo;Save&rsquo; on my profile nothing happens&hellip;"></textarea>
+
+      <div class="fb-voice" id="fb-voice-box">
+        <div class="fb-row">
+          <button type="button" class="fb-btn" id="fb-rec">&#127908; Record a voice note instead</button>
+          <span id="fb-timer" class="fb-note" aria-live="polite"></span>
+        </div>
+        <div id="fb-clip" hidden>
+          <audio controls id="fb-audio"></audio>
+          <div class="fb-row" style="margin-top:8px">
+            <button type="button" class="fb-btn" id="fb-transcribe">Turn it into text</button>
+            <button type="button" class="fb-btn" id="fb-remove">Remove recording</button>
+          </div>
+        </div>
+        <p class="fb-note" id="fb-voice-note">Speak freely &mdash; the recording is sent along with your message.</p>
+      </div>
+
+      <div id="fb-email-wrap" hidden>
+        <label class="fb-l" for="fb-email">Your email <span style="font-weight:400;color:var(--fb-muted)">(optional &mdash; only if you&rsquo;d like a reply)</span></label>
+        <input type="email" id="fb-email" autocomplete="email" placeholder="you@example.com">
+      </div>
+      <label class="fb-check"><input type="checkbox" id="fb-context" checked>
+        <span>Include the page I&rsquo;m on and my device type, so the team can reproduce the problem.</span></label>
+      <div class="fb-hp" aria-hidden="true"><label>Website <input type="text" id="fb-website" tabindex="-1" autocomplete="off"></label></div>
+      <p class="fb-err" id="fb-error" role="alert" hidden></p>
+      <div class="fb-actions">
+        <button type="button" class="fb-btn" id="fb-cancel">Cancel</button>
+        <button type="button" class="fb-btn fb-primary" id="fb-send">Send</button>
+      </div>
+    </div>
+    <div id="fb-done-view" class="fb-done" hidden>
+      <div class="fb-big">&#127881;</div>
+      <h2>Thank you!</h2>
+      <p class="fb-sub">Your message reached the team. We read every one.</p>
+      <div class="fb-actions" style="justify-content:center">
+        <button type="button" class="fb-btn" id="fb-again">Send another</button>
+        <button type="button" class="fb-btn fb-primary" id="fb-done-close">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  if (window.openFeedbackReport) return;
+  var $ = function (id) { return document.getElementById(id); };
+  var modal = $('fb-modal'), fab = $('fb-fab');
+  var rec = null, chunks = [], stream = null, tick = null, startedAt = 0, blob = null, blobUrl = null, MAX_S = 180;
+
+  function setErr(t) { var e = $('fb-error'); e.textContent = t || ''; e.hidden = !t; }
+  function stopStream() { if (tick) clearInterval(tick); tick = null; if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+  function clearClip() { blob = null; if (blobUrl) URL.revokeObjectURL(blobUrl); blobUrl = null; $('fb-clip').hidden = true; $('fb-audio').removeAttribute('src'); }
+  function resetForm() {
+    stopRecording(true); clearClip(); setErr('');
+    $('fb-message').value = ''; $('fb-website').value = ''; $('fb-timer').textContent = '';
+    $('fb-form-view').hidden = false; $('fb-done-view').hidden = true; $('fb-send').disabled = false; $('fb-send').textContent = 'Send';
+  }
+  function open(kind) {
+    var anon = modal.getAttribute('data-anon') === '1';
+    $('fb-email-wrap').hidden = !anon;
+    if (kind) { var r = modal.querySelector('input[name=fb-kind][value=' + kind + ']'); if (r) r.checked = true; }
+    modal.classList.add('fb-open');
+    setTimeout(function () { $('fb-message').focus(); }, 50);
+  }
+  function close() { stopRecording(true); modal.classList.remove('fb-open'); if (!$('fb-done-view').hidden) resetForm(); }
+  window.openFeedbackReport = function (kind) { open(kind); };
+  fab.addEventListener('click', function () { open(); });
+  ['fb-close', 'fb-cancel', 'fb-done-close'].forEach(function (id) { $(id).addEventListener('click', close); });
+  modal.addEventListener('mousedown', function (e) { if (e.target === modal) close(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && modal.classList.contains('fb-open')) close(); });
+  $('fb-again').addEventListener('click', function () { resetForm(); $('fb-message').focus(); });
+
+  // ---- voice note
+  var canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  if (!canRecord) { $('fb-rec').disabled = true; $('fb-voice-note').textContent = 'Voice notes are not available in this browser, or this page is not secure (https). You can still type your message.'; }
+  function stopRecording(discard) {
+    if (rec && rec.state !== 'inactive') { rec._discard = !!discard; try { rec.stop(); } catch (e) {} }
+    else stopStream();
+    $('fb-rec').classList.remove('fb-rec'); $('fb-rec').innerHTML = '&#127908; Record a voice note instead';
+  }
+  $('fb-rec').addEventListener('click', function () {
+    if (rec && rec.state === 'recording') { stopRecording(false); return; }
+    setErr('');
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
+      stream = s; chunks = []; clearClip();
+      rec = new MediaRecorder(s);
+      rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+      rec.onstop = function () {
+        var discard = rec._discard; stopStream(); $('fb-timer').textContent = '';
+        if (discard || !chunks.length) return;
+        blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+        blobUrl = URL.createObjectURL(blob); $('fb-audio').src = blobUrl; $('fb-clip').hidden = false;
+      };
+      rec.start(); startedAt = Date.now();
+      $('fb-rec').classList.add('fb-rec'); $('fb-rec').innerHTML = '<span class="fb-pulse"></span> Stop recording';
+      tick = setInterval(function () {
+        var s2 = Math.floor((Date.now() - startedAt) / 1000);
+        $('fb-timer').textContent = Math.floor(s2 / 60) + ':' + String(s2 % 60).padStart(2, '0') + ' / 3:00';
+        if (s2 >= MAX_S) stopRecording(false);
+      }, 250);
+    }).catch(function () { setErr('We could not use your microphone. Please allow microphone access in your browser, or just type your message.'); });
+  });
+  $('fb-remove').addEventListener('click', clearClip);
+  $('fb-transcribe').addEventListener('click', function () {
+    if (!blob) return; var b = $('fb-transcribe'); b.disabled = true; b.textContent = 'Listening…'; setErr('');
+    var fd = new FormData(); fd.append('audio', blob, 'note.webm');
+    fetch('/feedback_report/transcribe', { method: 'POST', body: fd, credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.success && res.transcript) { var m = $('fb-message'); m.value = (m.value ? m.value + '\n' : '') + res.transcript; }
+        else setErr(res.message || 'Could not turn that into text. Your recording will still be sent.');
+      })
+      .catch(function () { setErr('Could not turn that into text. Your recording will still be sent.'); })
+      .then(function () { b.disabled = false; b.textContent = 'Turn it into text'; });
+  });
+
+  // ---- send
+  $('fb-send').addEventListener('click', function () {
+    var msg = $('fb-message').value.trim();
+    if (!msg && !blob) { setErr('Please write a few words or record a voice note.'); $('fb-message').focus(); return; }
+    setErr('');
+    if (rec && rec.state === 'recording') { setErr('Please stop the recording first.'); return; }
+    var fd = new FormData();
+    fd.append('kind', (modal.querySelector('input[name=fb-kind]:checked') || {}).value || 'bug');
+    fd.append('message', msg);
+    fd.append('website', $('fb-website').value);
+    var ctx = $('fb-context').checked;
+    fd.append('include_context', ctx ? '1' : '0');
+    if (ctx) { fd.append('page_url', location.href.split('#')[0]); fd.append('viewport', window.innerWidth + 'x' + window.innerHeight); }
+    if (modal.getAttribute('data-anon') === '1') fd.append('contact_email', $('fb-email').value.trim());
+    if (blob) fd.append('audio', blob, 'note.webm');
+    var btn = $('fb-send'); btn.disabled = true; btn.textContent = 'Sending…';
+    fetch('/feedback_report', { method: 'POST', body: fd, credentials: 'same-origin' })
+      .then(function (r) { return r.json().catch(function () { return { success: false, message: 'Something went wrong. Please try again.' }; }); })
+      .then(function (res) {
+        if (res.success) { $('fb-form-view').hidden = true; $('fb-done-view').hidden = false; clearClip(); $('fb-message').value = ''; }
+        else { setErr(res.message || 'Something went wrong. Please try again.'); btn.disabled = false; btn.textContent = 'Send'; }
+      })
+      .catch(function () { setErr('We could not reach the server. Your message is still here - please try again.'); btn.disabled = false; btn.textContent = 'Send'; });
+  });
+})();
+</script>

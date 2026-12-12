@@ -15,6 +15,33 @@
         <input type="checkbox" id="li-own" class="mt-0.5">
         <span>This is my own LinkedIn profile.</span>
     </label>
+    <details class="mt-3 text-xs text-sky-800/80" id="li-browser">
+        <summary class="cursor-pointer select-none">Private profile, or the link did not work? Use the page you already have open in your own browser</summary>
+        <div class="mt-2 space-y-3">
+            <div>
+                <p class="font-medium text-sky-900">Option 1 - Copy and paste (easiest)</p>
+                <p>Open your LinkedIn profile, press <b>Ctrl+A</b> then <b>Ctrl+C</b>, and paste here:</p>
+                <textarea id="li-paste" rows="3" placeholder="Paste the text of your LinkedIn profile page here"
+                    class="w-full mt-1 px-3 py-2 rounded-lg border border-sky-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-sky-300"></textarea>
+                <button type="button" id="li-go-paste" class="mt-1 px-4 py-2 rounded-lg bg-white border border-sky-300 text-sky-800 text-sm font-medium hover:bg-sky-100 transition">Fill from pasted text</button>
+            </div>
+            <div>
+                <p class="font-medium text-sky-900">Option 2 - Save the page and upload it</p>
+                <p>On your profile press <b>Ctrl+S</b> (save as &ldquo;Webpage, HTML only&rdquo;) and choose that file:</p>
+                <div class="flex flex-wrap items-center gap-3 mt-1">
+                    <input type="file" id="li-html" accept=".html,.htm,text/html"
+                        class="text-sm text-slate-600 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-sky-100 file:text-sky-800 hover:file:bg-sky-200">
+                    <button type="button" id="li-go-html" class="px-4 py-2 rounded-lg bg-white border border-sky-300 text-sky-800 text-sm font-medium hover:bg-sky-100 transition">Fill from saved page</button>
+                </div>
+            </div>
+            <div>
+                <p class="font-medium text-sky-900">Option 3 - One-click bookmark</p>
+                <p>Drag this to your bookmarks bar:
+                    <a id="li-bookmarklet" href="#" class="inline-block px-3 py-1 rounded-lg bg-sky-600 text-white font-medium no-underline" onclick="return false;" draggable="true">Send to Mentor Connect</a>.
+                    Then open your LinkedIn profile and click it. You will be asked to confirm here before anything is read.</p>
+            </div>
+        </div>
+    </details>
     <details class="mt-3 text-xs text-sky-800/80">
         <summary class="cursor-pointer select-none">Link not working? Upload your LinkedIn PDF instead (works without a link lookup)</summary>
         <div class="flex flex-wrap items-center gap-3 mt-2">
@@ -92,6 +119,43 @@
                 body: JSON.stringify({ url: url, own_profile: true })
             });
         }, 'Could not read that profile.');
+    });
+
+    function ownOk() {
+        if (document.getElementById('li-own').checked) return true;
+        say('Please confirm this is your own profile.', 'text-amber-600'); return false;
+    }
+    document.getElementById('li-go-paste').addEventListener('click', function () {
+        var t = document.getElementById('li-paste').value;
+        if (t.trim().length < 40) { say('Paste the text of your LinkedIn profile page first.', 'text-amber-600'); return; }
+        if (!ownOk()) return;
+        run(this, function () {
+            return fetch('/ai/profile_from_linkedin_page', { method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: t, own_profile: true }) });
+        }, 'Could not read that text.');
+    });
+    document.getElementById('li-go-html').addEventListener('click', function () {
+        var f = document.getElementById('li-html').files[0];
+        if (!f) { say('Choose the saved LinkedIn page first.', 'text-amber-600'); return; }
+        if (!ownOk()) return;
+        var fd = new FormData(); fd.append('file', f); fd.append('own_profile', 'true');
+        run(this, function () { return fetch('/ai/profile_from_linkedin_page', { method: 'POST', body: fd, credentials: 'same-origin' }); }, 'Could not read that page.');
+    });
+    // Bookmarklet: runs on the user's own LinkedIn tab, reads the visible page text and hands it to our confirm page.
+    (function () {
+        var o = location.origin;
+        var code = "(function(){var t=document.body.innerText;var w=window.open('" + o + "/linkedin_import','_blank');" +
+            "if(!w){alert('Please allow pop-ups for this site, then click again.');return;}var n=0;" +
+            "var iv=setInterval(function(){try{w.postMessage({type:'li-profile-text',text:t.slice(0,400000)},'" + o + "');}catch(e){}" +
+            "if(++n>60)clearInterval(iv);},500);window.addEventListener('message',function(e){if(e.data&&e.data.type==='li-received')clearInterval(iv);});})();";
+        document.getElementById('li-bookmarklet').setAttribute('href', 'javascript:' + encodeURIComponent(code));
+    })();
+    // Came back from the bookmarklet confirm page with details to apply.
+    window.addEventListener('load', function () {   // the form sits below this block, so wait for the whole page
+        try {
+            var pending = sessionStorage.getItem('li_pending');
+            if (pending) { sessionStorage.removeItem('li_pending'); setTimeout(function () { apply(JSON.parse(pending)); }, 600); }   // after the page's own start-up scripts
+        } catch (e) {}
     });
 
     goPdf.addEventListener('click', function () {

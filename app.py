@@ -2977,6 +2977,38 @@ class ReflectionAttachment(db.Model):
     uploader = db.relationship("User", foreign_keys=[uploader_id])
 
 
+#------------Bug report / feedback box-------------------
+class FeedbackReport(db.Model):
+    """What people type or say in the always-visible "Report a bug / Share feedback" box.
+    Works before sign-in too (user_id stays empty then). The optional voice note is compressed
+    and kept in Drive (or on the instance disk); the row only stores a pointer."""
+    __tablename__ = "feedback_reports"
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(20), nullable=False, default="bug")      # bug | idea | praise | other
+    message = db.Column(db.Text)
+    status = db.Column(db.String(20), nullable=False, default="new")    # new | in_progress | resolved
+    admin_note = db.Column(db.Text)
+    user_id = db.Column(db.Integer, db.ForeignKey("signup_details.id", ondelete="SET NULL"), nullable=True)
+    user_name = db.Column(db.String(200))        # snapshot, so the report still reads well if the account goes
+    user_email = db.Column(db.String(255))
+    user_role = db.Column(db.String(30))         # Mentor / Mentee / Institution / Admin / Partner / Visitor
+    contact_email = db.Column(db.String(255))    # optional reply address given by a visitor
+    page_url = db.Column(db.String(500))
+    user_agent = db.Column(db.String(400))
+    viewport = db.Column(db.String(40))
+    audio_storage = db.Column(db.String(20))     # drive | local
+    audio_drive_id = db.Column(db.String(255))
+    audio_local_path = db.Column(db.String(255))
+    audio_name = db.Column(db.String(255))
+    audio_type = db.Column(db.String(100))
+    audio_size = db.Column(db.Integer)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    updated_at = db.Column(db.DateTime)
+
+    user = db.relationship("User", foreign_keys=[user_id])
+
+
 #------------Mentor Coupon / QR Key Table-------------------
 class MentorCoupon(db.Model):
     """A single-use coupon a mentor hands out.
@@ -7075,6 +7107,13 @@ def delete_user(user_id):
             ReflectionAttachment.query.filter_by(uploader_id=user_id).delete(synchronize_session=False)
         except Exception as att_err:
             app.logger.warning(f"delete_user: could not list stored files: {att_err}")
+        try:   # their bug reports / feedback (and voice notes) go with the account
+            for fr in FeedbackReport.query.filter_by(user_id=user_id).all():
+                if fr.audio_storage == "drive" and fr.audio_drive_id:
+                    _erase_drive_ids.append(fr.audio_drive_id)
+                db.session.delete(fr)
+        except Exception as fr_err:
+            app.logger.warning(f"delete_user: could not remove feedback reports: {fr_err}")
 
         # Delete the user (real erasure: the record is gone, not hidden)
         db.session.expire_all()
@@ -12495,7 +12534,7 @@ def _resolve_meeting_type(meeting, participants_info=None):
     Resolve mentoring type for a meeting: 'anchor', 'special', 'sgm', or 'standard'.
     Returns a dict with:
       type: 'anchor' | 'special' | 'sgm' | 'standard'
-      label: 'Anchor Mentoring' | 'Special Mentoring' | 'SGM (Small Group)' | '1-on-1 Mentoring'
+      label: 'Anchor Mentoring' | 'Special Mentoring' | 'SGM (Small Group Mentoring)' | '1-on-1 Mentoring'
       color_code: 'indigo' | 'purple' | 'emerald' | 'sky'
       badge_bg: Tailwind bg class
       badge_text: Tailwind text class
@@ -12578,7 +12617,7 @@ def _resolve_meeting_type(meeting, participants_info=None):
         },
         "sgm": {
             "type": "sgm",
-            "label": "SGM (Small Group)",
+            "label": "SGM (Small Group Mentoring)",
             "color_code": "emerald",
             "hex_color": "#059669",
             "badge_bg": "bg-emerald-100",
@@ -13941,6 +13980,273 @@ def ai_profile_from_linkedin_url():
         return jsonify({"success": False, "message": "No usable details were found for that profile."}), 422
     fields["linkedin_link"] = url
     return jsonify({"success": True, "fields": fields})
+
+
+# ===== Bug report / feedback box (login page + every signed-in page) =====
+FEEDBACK_KINDS = {"bug": "Bug", "idea": "Idea", "praise": "Praise", "other": "Other"}
+FEEDBACK_STATUSES = {"new": "New", "in_progress": "In progress", "resolved": "Resolved"}
+_feedback_hits = {}   # sender key -> [timestamps]
+
+
+def _feedback_sender_key():
+    if session.get("user_id"):
+        return f"u{session['user_id']}"
+    ip = (request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For") or request.remote_addr or "?")
+    return "ip" + ip.split(",")[0].strip()
+
+
+def _feedback_rate_limited(limit=10, window=3600):
+    key, now = _feedback_sender_key(), time.time()
+    recent = [t for t in _feedback_hits.get(key, []) if now - t < window]
+    if len(recent) >= limit:
+        _feedback_hits[key] = recent
+        return True
+    recent.append(now)
+    _feedback_hits[key] = recent
+    return False
+
+
+_ROLE_LABELS = {"0": "Admin", "1": "Mentor", "2": "Mentee", "3": "Institution", "4": "Partner"}
+
+
+@app.route("/feedback_report", methods=["POST"])
+def submit_feedback_report():
+    """Anyone - signed in or not - can send a bug report / feedback, with an optional voice note."""
+    import audio_compress
+    if (request.form.get("website") or "").strip():          # honeypot: real people leave it empty
+        return jsonify({"success": True, "id": 0, "message": "Thank you!"})
+    kind = (request.form.get("kind") or "bug").strip().lower()
+    kind = kind if kind in FEEDBACK_KINDS else "other"
+    message = (request.form.get("message") or "").strip()[:4000]
+    audio = request.files.get("audio")
+    data = audio.read(audio_compress.MAX_AUDIO_BYTES + 1) if audio else b""
+    if not message and not data:
+        return jsonify({"success": False, "message": "Please write a few words or record a voice note."}), 400
+    if _feedback_rate_limited():
+        return jsonify({"success": False, "message": "You have sent a lot of reports in a short time. Please try again a little later."}), 429
+    if data:
+        if len(data) > audio_compress.MAX_AUDIO_BYTES:
+            return jsonify({"success": False, "message": "That recording is too large (25 MB maximum)."}), 400
+        if not audio_compress.sniff_audio(data):
+            return jsonify({"success": False, "message": "That does not look like an audio recording."}), 400
+
+    user = None
+    if "email" in session:
+        user = User.query.filter_by(email=session["email"]).first()
+    contact = (request.form.get("contact_email") or "").strip()[:255]
+    if contact and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", contact):
+        contact = ""
+    include_ctx = (request.form.get("include_context") or "1") != "0"
+    rep = FeedbackReport(
+        kind=kind, message=message or None,
+        user_id=user.id if user else None, user_name=(user.name if user else None), user_email=(user.email if user else None),
+        user_role=_ROLE_LABELS.get(str(session.get("user_type", "")), "Visitor") if user else "Visitor",
+        contact_email=contact or None,
+        page_url=((request.form.get("page_url") or "")[:500] if include_ctx else None) or None,
+        user_agent=((request.headers.get("User-Agent") or "")[:400] if include_ctx else None) or None,
+        viewport=((request.form.get("viewport") or "")[:40] if include_ctx else None) or None)
+    db.session.add(rep)
+    try:
+        db.session.flush()
+        if data:
+            data, ctype, ext, compressed = audio_compress.compress_voice(data)
+            stamp_ = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+            name = f"report{rep.id}_{kind}_{stamp_}.{ext}"
+            rep.audio_name, rep.audio_type, rep.audio_size = name, ctype, len(data)
+            drive_id = storage_service.upload_bytes_to_drive(data, name, ctype, "feedback_reports")
+            if drive_id:
+                rep.audio_storage, rep.audio_drive_id = "drive", drive_id
+            else:
+                folder = os.path.join(app.instance_path, "feedback_audio")
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, name), "wb") as fh:
+                    fh.write(data)
+                rep.audio_storage, rep.audio_local_path = "local", name
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"submit_feedback_report failed: {e}")
+        return jsonify({"success": False, "message": "Sorry, we could not save that just now. Please try again."}), 500
+    app.logger.info(f"FEEDBACK_REPORT id={rep.id} kind={kind} by={rep.user_email or 'visitor'} audio={bool(rep.audio_storage)}")
+    return jsonify({"success": True, "id": rep.id, "message": "Thank you! Your report reached the team."})
+
+
+@app.route("/feedback_report/transcribe", methods=["POST"])
+def feedback_report_transcribe():
+    """Optional: turn the voice note into text so it can fill the message box. Never required."""
+    audio = request.files.get("audio")
+    data = audio.read(10 * 1024 * 1024 + 1) if audio else b""
+    if not data or len(data) > 10 * 1024 * 1024:
+        return jsonify({"success": False, "message": "No usable recording."}), 400
+    if _feedback_rate_limited(limit=15):
+        return jsonify({"success": False, "message": "Please try again later."}), 429
+    mimetype = (audio.mimetype or "audio/webm").split(";")[0]
+    ext = {"audio/webm": "webm", "video/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a",
+           "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav"}.get(mimetype, "webm")
+    try:
+        import ai_feedback_service
+        if not ai_feedback_service.is_ai_configured():
+            return jsonify({"success": False, "message": "Voice-to-text is not switched on - your recording will be sent as audio."}), 503
+        text = ai_feedback_service.transcribe_audio_cloud(data, f"recording.{ext}", mimetype)
+    except Exception as e:
+        app.logger.warning(f"feedback_report_transcribe failed: {e}")
+        return jsonify({"success": False, "message": "Could not turn that into text - your recording will be sent as audio."}), 502
+    return jsonify({"success": bool(text), "transcript": text or "", "message": "" if text else "No speech detected."})
+
+
+@app.route("/supervisor/feedback_reports")
+def supervisor_feedback_reports():
+    """Admin: every bug report / feedback with who sent it and when."""
+    if not _supervisor_or_none():
+        return redirect(url_for("signin"))
+    kind = (request.args.get("kind") or "").strip()
+    status = (request.args.get("status") or "").strip()
+    q = (request.args.get("q") or "").strip()
+    page = max(1, int(request.args.get("page", 1) or 1)) if str(request.args.get("page", "1")).isdigit() else 1
+    query = FeedbackReport.query
+    if kind in FEEDBACK_KINDS:
+        query = query.filter(FeedbackReport.kind == kind)
+    if status in FEEDBACK_STATUSES:
+        query = query.filter(FeedbackReport.status == status)
+    if q:
+        like = f"%{q}%"
+        query = query.filter(db.or_(FeedbackReport.message.ilike(like), FeedbackReport.user_name.ilike(like),
+                                    FeedbackReport.user_email.ilike(like), FeedbackReport.contact_email.ilike(like),
+                                    FeedbackReport.page_url.ilike(like)))
+    total = query.count()
+    per_page = 25
+    rows = query.order_by(FeedbackReport.created_at.desc()).offset((page - 1) * per_page).limit(per_page).all()
+    counts = {k: FeedbackReport.query.filter_by(status=k).count() for k in FEEDBACK_STATUSES}
+    return render_template("supervisor/supervisor_feedback_reports.html", reports=rows, total=total, page=page,
+                           pages=max(1, -(-total // per_page)), counts=counts, kinds=FEEDBACK_KINDS,
+                           statuses=FEEDBACK_STATUSES, f_kind=kind, f_status=status, q=q, show_sidebar=True)
+
+
+@app.route("/supervisor/feedback_reports/<int:report_id>/update", methods=["POST"])
+def supervisor_feedback_report_update(report_id):
+    if not _supervisor_or_none():
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+    rep = db.session.get(FeedbackReport, report_id)
+    if not rep:
+        return jsonify({"success": False, "message": "Not found"}), 404
+    data = request.get_json(silent=True) or request.form
+    if data.get("status") in FEEDBACK_STATUSES:
+        rep.status = data["status"]
+    if "admin_note" in data:
+        rep.admin_note = (data.get("admin_note") or "").strip()[:2000] or None
+    rep.updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({"success": True, "status": rep.status})
+
+
+@app.route("/supervisor/feedback_reports/<int:report_id>/delete", methods=["POST"])
+def supervisor_feedback_report_delete(report_id):
+    if not _supervisor_or_none():
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+    rep = db.session.get(FeedbackReport, report_id)
+    if not rep:
+        return jsonify({"success": False, "message": "Not found"}), 404
+    try:
+        if rep.audio_storage == "drive" and rep.audio_drive_id:
+            storage_service.delete_drive_file_by_id(rep.audio_drive_id)
+        if rep.audio_local_path:
+            path = os.path.join(app.instance_path, "feedback_audio", os.path.basename(rep.audio_local_path))
+            if os.path.isfile(path):
+                os.remove(path)
+        db.session.delete(rep)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"success": False, "message": str(e)}), 500
+    return jsonify({"success": True})
+
+
+@app.route("/supervisor/feedback_reports/<int:report_id>/audio")
+def supervisor_feedback_report_audio(report_id):
+    if not _supervisor_or_none():
+        return abort(401)
+    rep = db.session.get(FeedbackReport, report_id)
+    if not rep or not rep.audio_storage:
+        return abort(404)
+    body = None
+    if rep.audio_storage == "drive":
+        body = storage_service.download_drive_file_bytes(rep.audio_drive_id)
+    elif rep.audio_local_path:
+        path = os.path.join(app.instance_path, "feedback_audio", os.path.basename(rep.audio_local_path))
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                body = fh.read()
+    if body is None:
+        return abort(404)
+    import io as _io
+    from flask import send_file
+    resp = send_file(_io.BytesIO(body), mimetype=rep.audio_type or "audio/mp4", conditional=True,
+                     download_name=rep.audio_name or "report-audio", max_age=300)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Cache-Control"] = "private, max-age=300"
+    return resp
+
+
+@app.context_processor
+def _inject_feedback_new_count():
+    """Number of unread reports, shown as a badge next to the admin's 'Bug reports' link."""
+    try:
+        if str(session.get("user_type")) == "0":
+            return {"feedback_new_count": FeedbackReport.query.filter_by(status="new").count()}
+    except Exception:
+        pass
+    return {"feedback_new_count": 0}
+
+
+@app.route("/ai/profile_from_linkedin_page", methods=["POST"])
+def ai_profile_from_linkedin_page():
+    """Suggested profile values from a LinkedIn page the USER hands over from their own browser:
+    text they copied from their profile, a page they saved as .html, or what the bookmarklet sent.
+    The user must confirm it is their own profile; nothing is saved here."""
+    import linkedin_public
+    vtype = str(session.get("user_type", ""))
+    if "email" not in session or vtype not in ("1", "2"):
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+    data = request.get_json(silent=True) or request.form or {}
+    if str(data.get("own_profile")).lower() not in ("1", "true", "yes", "on"):
+        return jsonify({"success": False, "message": "Please confirm this is your own LinkedIn profile."}), 400
+    if _ai_rate_limited(session["email"]):
+        return jsonify({"success": False, "message": "Too many lookups. Please try again later."}), 429
+    upload = request.files.get("file")
+    try:
+        if upload and upload.filename:
+            raw = upload.read(5 * 1024 * 1024 + 1)
+            if len(raw) > 5 * 1024 * 1024:
+                return jsonify({"success": False, "message": "That file is too large (5 MB maximum)."}), 400
+            if raw[:4] == b"%PDF":
+                return jsonify({"success": False, "message": "That is a PDF - use 'Fill from PDF' for it."}), 400
+            profile = linkedin_public.parse_html(raw.decode("utf-8", "replace"))
+        else:
+            text = str(data.get("text") or "")[:400000]
+            if len(text.strip()) < 40:
+                return jsonify({"success": False, "message": "Nothing to read yet. Paste the text of your LinkedIn profile page."}), 400
+            profile = linkedin_public.parse_page_text(text) if "<html" not in text[:2000].lower() else linkedin_public.parse_html(text)
+    except Exception as e:
+        app.logger.error(f"ai_profile_from_linkedin_page failed: {e}")
+        return jsonify({"success": False, "message": "Could not read that page."}), 500
+    fields = _li.map_to_fields(profile, "mentor" if vtype == "1" else "mentee")
+    if not fields:
+        return jsonify({"success": False, "message": "No profile details could be found in that. Make sure it is your LinkedIn "
+                                                     "profile page (with Experience / Education showing)."}), 422
+    url = profile.get("linkedin_url") or ""
+    if url.startswith("https://www.linkedin.com/in/"):
+        fields["linkedin_link"] = url
+    app.logger.info(f"LINKEDIN_PAGE_IMPORT user={session['email']} fields={len(fields)}")
+    return jsonify({"success": True, "fields": fields})
+
+
+@app.route("/linkedin_import")
+def linkedin_import_page():
+    """Landing page for the bookmarklet: shows what the user's own LinkedIn tab sent, asks to confirm."""
+    if "email" not in session or str(session.get("user_type", "")) not in ("1", "2"):
+        return redirect(url_for("signin"))
+    edit_url = url_for("editmentorprofile") if str(session.get("user_type")) == "1" else url_for("editmenteeprofile")
+    return render_template("components/linkedin_import.html", edit_url=edit_url)
 
 
 _VOICE_FORMS_BY_TYPE = {
