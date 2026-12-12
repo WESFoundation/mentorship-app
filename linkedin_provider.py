@@ -358,16 +358,11 @@ def status():
     if name in ("disabled", "none", "off"):
         return False, "LINKEDIN_PROVIDER is disabled"
     if not name:
-<<<<<<< HEAD
+        if (os.environ.get("LINKEDIN_API_KEY") or "").strip():
+            return True, "provider 'peopledatalabs'"
         if public_fetch_enabled():
             return True, "public profile page (no paid provider set)"
         return False, "LINKEDIN_PROVIDER is not set (use 'peopledatalabs') and LINKEDIN_PUBLIC_FETCH=0"
-=======
-        # Unset defaults to public metadata/AI lookup unless someone explicitly set API key for PDL
-        if (os.environ.get("LINKEDIN_API_KEY") or "").strip():
-            return True, "provider 'peopledatalabs'"
-        return True, "provider 'public'"
->>>>>>> 773d485e9af4da59f04b02d4013db744df8247db
     if name not in PROVIDERS:
         return False, f"LINKEDIN_PROVIDER '{name}' is unknown (use one of: {', '.join(sorted(PROVIDERS))})"
     if name in ("peopledatalabs", "proxycurl") and not (os.environ.get("LINKEDIN_API_KEY") or "").strip():
@@ -380,8 +375,9 @@ def is_configured():
 
 
 def fetch_profile(url):
-<<<<<<< HEAD
     name = (os.environ.get("LINKEDIN_PROVIDER") or "").strip().lower()
+    if not name and (os.environ.get("LINKEDIN_API_KEY") or "").strip():
+        name = "peopledatalabs"
     if name in PROVIDERS and status()[0]:
         try:
             return PROVIDERS[name](normalize_url(url))
@@ -392,15 +388,6 @@ def fetch_profile(url):
         import linkedin_public
         return linkedin_public.fetch_public(url)
     raise LinkedInError("Filling from a LinkedIn link isn't set up on this server yet.", 503)
-=======
-    raw = os.environ.get("LINKEDIN_PROVIDER")
-    name = (raw if raw is not None else "public").strip().lower()
-    if not name:
-        name = "peopledatalabs" if (os.environ.get("LINKEDIN_API_KEY") or "").strip() else "public"
-    if name not in PROVIDERS:
-        raise LinkedInError("Filling from a LinkedIn link isn't set up on this server yet.", 503)
-    return PROVIDERS[name](normalize_url(url))
->>>>>>> 773d485e9af4da59f04b02d4013db744df8247db
 
 
 # ------------------------------------------------------------------- mapping
