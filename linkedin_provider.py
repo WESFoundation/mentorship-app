@@ -185,11 +185,11 @@ def _structure_public_snippet_with_llm(snippet_text):
         payload = {
             "messages": [
                 {"role": "system", "content": sys_msg},
-                {"role": "user", "content": snippet_text[:4000]}
+                {"role": "user", "content": snippet_text[:18000]}
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
-            "max_tokens": 500
+            "max_tokens": 900
         }
         if azure_key and azure_endpoint:
             ep = azure_endpoint.rstrip("/")
