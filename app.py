@@ -14260,6 +14260,7 @@ def ai_profile_from_linkedin_page():
     if _ai_rate_limited(session["email"]):
         return jsonify({"success": False, "message": "Too many lookups. Please try again later."}), 429
     upload = request.files.get("file")
+    raw_text_for_llm = ""
     try:
         if upload and upload.filename:
             raw = upload.read(5 * 1024 * 1024 + 1)
@@ -14267,16 +14268,29 @@ def ai_profile_from_linkedin_page():
                 return jsonify({"success": False, "message": "That file is too large (5 MB maximum)."}), 400
             if raw[:4] == b"%PDF":
                 return jsonify({"success": False, "message": "That is a PDF - use 'Fill from PDF' for it."}), 400
-            profile = linkedin_public.parse_html(raw.decode("utf-8", "replace"))
+            decoded = raw.decode("utf-8", "replace")
+            profile = linkedin_public.parse_html(decoded)
+            raw_text_for_llm = linkedin_public.html_to_text(decoded)
         else:
             text = str(data.get("text") or "")[:400000]
             if len(text.strip()) < 40:
                 return jsonify({"success": False, "message": "Nothing to read yet. Paste the text of your LinkedIn profile page."}), 400
-            profile = linkedin_public.parse_page_text(text) if "<html" not in text[:2000].lower() else linkedin_public.parse_html(text)
+            is_html = "<html" in text[:2000].lower()
+            profile = linkedin_public.parse_html(text) if is_html else linkedin_public.parse_page_text(text)
+            raw_text_for_llm = linkedin_public.html_to_text(text) if is_html else text
     except Exception as e:
         app.logger.error(f"ai_profile_from_linkedin_page failed: {e}")
         return jsonify({"success": False, "message": "Could not read that page."}), 500
-    fields = _li.map_to_fields(profile, "mentor" if vtype == "1" else "mentee")
+    role_key = "mentor" if vtype == "1" else "mentee"
+    fields = _li.map_to_fields(profile, role_key)
+    # Fallback to Foundry/Groq AI when regex parser misses modern LinkedIn DOM layout
+    if (not fields or len(fields) < 3) and raw_text_for_llm.strip():
+        llm_data = _li._structure_public_snippet_with_llm(raw_text_for_llm)
+        if llm_data:
+            for k, v in llm_data.items():
+                if v and not profile.get(k):
+                    profile[k] = v
+            fields = _li.map_to_fields(profile, role_key)
     if not fields:
         return jsonify({"success": False, "message": "No profile details could be found in that. Make sure it is your LinkedIn "
                                                      "profile page (with Experience / Education showing)."}), 422
