@@ -32,7 +32,10 @@ _MONTHS = ("january|february|march|april|may|june|july|august|september|october|
 _DATES = re.compile(
     rf"^(?:(?:{_MONTHS})\.?\s+)?(?P<s>(?:19|20)\d{{2}})\s*[-–—]\s*(?:(?:{_MONTHS})\.?\s+)?(?P<e>(?:19|20)\d{{2}}|present)\b",
     re.I)
-_EDU_YEARS = re.compile(r"^(?P<s>(?:19|20)\d{2})?\s*[-–—]\s*(?P<e>(?:19|20)\d{2})?$")
+_EDU_YEARS = re.compile(
+    rf"^(?:(?:{_MONTHS})\.?\s+)?(?P<s>(?:19|20)\d{{2}})?\s*[-–—]\s*(?:(?:{_MONTHS})\.?\s+)?(?P<e>(?:19|20)\d{{2}}|present)?(?:\s*[·•].*)?$",
+    re.I,
+)
 _EMPLOYMENT = re.compile(r"\b(full[- ]time|part[- ]time|contract|internship|freelance|self[- ]employed|apprenticeship|"
                          r"seasonal|temporary|volunteer)\b", re.I)
 _HEADINGS = {"about", "experience", "education", "skills", "licenses & certifications", "certifications",
@@ -177,13 +180,16 @@ def _is_heading(l):
 
 
 def _section(lines, *names):
+    best = []
     for i, l in enumerate(lines):
         if l.lower().rstrip(":") in names:
             j = i + 1
             while j < len(lines) and not _is_heading(lines[j]):
                 j += 1
-            return lines[i + 1:j]
-    return []
+            candidate = lines[i + 1:j]
+            if len(candidate) > len(best):
+                best = candidate
+    return best
 
 
 def parse_page_text(text):
@@ -241,7 +247,7 @@ def parse_page_text(text):
                                                  "licenses and certifications") if len(c) <= 120][:10]
     about = _section(lines, "about", "summary")
     out["summary"] = " ".join(about)[:1000]
-    for i, l in enumerate(lines[:40]):      # headline = the line after the name near the top
+    for i, l in enumerate(lines[:80]):      # headline = the line after the name near the top
         if _is_heading(l):
             break
         if (" at " in l or "|" in l) and len(l) < 200 and i > 0:

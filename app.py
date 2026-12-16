@@ -14283,15 +14283,22 @@ def ai_profile_from_linkedin_page():
         return jsonify({"success": False, "message": "Could not read that page."}), 500
     role_key = "mentor" if vtype == "1" else "mentee"
     fields = _li.map_to_fields(profile, role_key)
+    app.logger.info(
+        f"LINKEDIN_PAGE_PARSE user={session['email']} text_len={len(raw_text_for_llm)} "
+        f"regex_fields={list(fields.keys())} preview={raw_text_for_llm[:180].replace(chr(10), ' | ')!r}"
+    )
     # Fallback to Foundry/Groq AI when regex parser misses modern LinkedIn DOM layout
     if (not fields or len(fields) < 3) and raw_text_for_llm.strip():
         llm_data = _li._structure_public_snippet_with_llm(raw_text_for_llm)
+        app.logger.info(f"LINKEDIN_PAGE_LLM user={session['email']} llm_keys={list((llm_data or {}).keys())}")
         if llm_data:
             for k, v in llm_data.items():
                 if v and not profile.get(k):
                     profile[k] = v
             fields = _li.map_to_fields(profile, role_key)
     if not fields:
+        _sample_lines = [l.strip() for l in raw_text_for_llm.splitlines() if l.strip()][:25]
+        app.logger.warning(f"LINKEDIN_PAGE_EMPTY user={session['email']} text_len={len(raw_text_for_llm)} first_lines={_sample_lines}")
         return jsonify({"success": False, "message": "No profile details could be found in that. Make sure it is your LinkedIn "
                                                      "profile page (with Experience / Education showing)."}), 422
     url = profile.get("linkedin_url") or ""

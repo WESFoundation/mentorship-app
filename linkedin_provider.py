@@ -175,6 +175,7 @@ def _structure_public_snippet_with_llm(snippet_text):
         azure_key, azure_endpoint, azure_deployment = ai_feedback_service.get_azure_config()
         groq_key = ai_feedback_service.get_groq_api_key()
         if not ((azure_key and azure_endpoint) or groq_key):
+            logger.warning("LINKEDIN_LLM_SKIPPED: neither Azure Foundry nor Groq API key is configured.")
             return {}
         sys_msg = (
             "Extract ONLY explicitly stated facts from this public LinkedIn metadata snippet into JSON. "
@@ -206,7 +207,7 @@ def _structure_public_snippet_with_llm(snippet_text):
             parsed = _json.loads(data["choices"][0]["message"]["content"])
             return parsed if isinstance(parsed, dict) else {}
     except Exception as err:
-        logger.debug("Public snippet LLM extraction skipped: %s", err)
+        logger.warning("LINKEDIN_LLM_ERROR: %s", err)
         return {}
 
 

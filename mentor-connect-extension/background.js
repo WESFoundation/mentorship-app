@@ -66,10 +66,13 @@ async function fetchLinkedInHtml(rawUrl) {
 
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: () => ({
-        url: location.href,
-        text: document.body ? document.body.innerText : '',
-      }),
+      func: () => {
+        const main = document.querySelector('main');
+        const txt = (main && main.innerText && main.innerText.trim().length > 150)
+          ? main.innerText
+          : (document.body ? document.body.innerText : '');
+        return { url: location.href, text: txt };
+      },
     });
 
     const finalUrl = String((result && result.url) || '').toLowerCase();
