@@ -13947,7 +13947,7 @@ def _ai_rate_limited(email):
 
 @app.route("/ai/profile_from_linkedin", methods=["POST"])
 def ai_profile_from_linkedin():
-    """Reads an uploaded LinkedIn PDF export and returns suggested profile values.
+    """Reads an uploaded resume, CV, LinkedIn PDF, or document and returns suggested profile values.
     Nothing is saved: the page fills the form and the user reviews it."""
     vtype = str(session.get("user_type", ""))
     if "email" not in session or vtype not in ("1", "2"):
@@ -13956,76 +13956,22 @@ def ai_profile_from_linkedin():
         return jsonify({"success": False, "message": "Too many AI requests. Please try again later."}), 429
     file = request.files.get("file")
     if not file or not file.filename:
-        return jsonify({"success": False, "message": "Choose your LinkedIn PDF first."}), 400
+        return jsonify({"success": False, "message": "Choose a document (PDF, DOCX, TXT, etc.) first."}), 400
+    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+    if ext not in _ai.SUPPORTED_DOC_EXTS:
+        return jsonify({"success": False, "message": "Unsupported file type. Upload PDF, DOCX, DOC, TXT, MD, RTF, CSV, or HTML."}), 400
     data = file.read(5 * 1024 * 1024 + 1)
     if len(data) > 5 * 1024 * 1024:
-        return jsonify({"success": False, "message": "PDF is too large (5 MB maximum)."}), 400
-    if not data.startswith(b"%PDF"):
-        return jsonify({"success": False, "message": "That is not a PDF file."}), 400
+        return jsonify({"success": False, "message": "Document is too large (5 MB maximum)."}), 400
     try:
-        fields = _ai.extract_profile_from_pdf(data, "mentor" if vtype == "1" else "mentee")
+        fields = _ai.extract_profile_from_document(data, file.filename, "mentor" if vtype == "1" else "mentee")
     except _ai.AIError as e:
         return jsonify({"success": False, "message": str(e)}), 502
     except Exception as e:
         app.logger.error(f"ai_profile_from_linkedin failed: {e}")
-        return jsonify({"success": False, "message": "Could not read the PDF."}), 500
+        return jsonify({"success": False, "message": "Could not read that document."}), 500
     if not fields:
-        return jsonify({"success": False, "message": "No profile details could be found in that PDF."}), 422
-    return jsonify({"success": True, "fields": fields})
-
-
-import linkedin_provider as _li
-
-# Say at start-up whether "fill from LinkedIn link" can work, so a missing key is not a mystery.
-_li_ready, _li_reason = _li.status()
-print(f"LinkedIn link autofill: {'READY - ' if _li_ready else 'NOT CONFIGURED - '}{_li_reason}")
-
-
-@app.route("/ai/profile_from_linkedin_url", methods=["POST"])
-def ai_profile_from_linkedin_url():
-    """Suggested profile values from a LinkedIn profile URL alone (no PDF).
-
-    The lookup returns personal data, so the user must confirm it is their own
-    profile; every lookup is logged. Nothing is saved: the page fills the empty form
-    boxes and the user reviews them before pressing Save."""
-    vtype = str(session.get("user_type", ""))
-    if "email" not in session or vtype not in ("1", "2"):
-        return jsonify({"success": False, "message": "Unauthorized"}), 401
-    data = request.get_json(silent=True) or request.form or {}
-    if str(data.get("own_profile")).lower() not in ("1", "true", "yes", "on"):
-        return jsonify({"success": False,
-                        "message": "Please confirm this is your own LinkedIn profile."}), 400
-    if not _li.is_configured():
-        app.logger.warning(f"LinkedIn link autofill requested but not configured: {_li.status()[1]}")
-        return jsonify({"success": False,
-                        "message": "Filling from a link isn't available on this server yet. "
-                                   "Please use \"Upload your LinkedIn PDF\" below (On LinkedIn: More > Save to PDF) - "
-                                   "it fills the same fields."}), 503
-    try:
-        url = _li.normalize_url(data.get("url"))
-    except _li.LinkedInError as e:
-        return jsonify({"success": False, "message": str(e)}), e.status
-    if _ai_rate_limited(session["email"]):
-        return jsonify({"success": False, "message": "Too many lookups. Please try again later."}), 429
-    app.logger.info(f"LINKEDIN_LOOKUP user={session['email']} url={url}")
-    try:
-        profile = _li.fetch_profile(url)
-    except _li.LinkedInPublicLimitedError as e:
-        return jsonify({
-            "success": True,
-            "partial": True,
-            "message": str(e),
-            "fields": {"linkedin_link": url},
-        })
-    except _li.LinkedInError as e:
-        return jsonify({"success": False, "message": str(e)}), e.status
-    except Exception as e:
-        app.logger.error(f"ai_profile_from_linkedin_url failed: {e}")
-        return jsonify({"success": False, "message": "Could not look up that profile."}), 500
-    fields = _li.map_to_fields(profile, "mentor" if vtype == "1" else "mentee")
-    if not fields:
-        return jsonify({"success": False, "message": "No usable details were found for that profile."}), 422
-    fields["linkedin_link"] = url
+        return jsonify({"success": False, "message": "No profile details could be found in that document."}), 422
     return jsonify({"success": True, "fields": fields})
 
 
@@ -14243,78 +14189,6 @@ def _inject_feedback_new_count():
     except Exception:
         pass
     return {"feedback_new_count": 0}
-
-
-@app.route("/ai/profile_from_linkedin_page", methods=["POST"])
-def ai_profile_from_linkedin_page():
-    """Suggested profile values from a LinkedIn page the USER hands over from their own browser:
-    text they copied from their profile, a page they saved as .html, or what the bookmarklet sent.
-    The user must confirm it is their own profile; nothing is saved here."""
-    import linkedin_public
-    vtype = str(session.get("user_type", ""))
-    if "email" not in session or vtype not in ("1", "2"):
-        return jsonify({"success": False, "message": "Unauthorized"}), 401
-    data = request.get_json(silent=True) or request.form or {}
-    if str(data.get("own_profile")).lower() not in ("1", "true", "yes", "on"):
-        return jsonify({"success": False, "message": "Please confirm this is your own LinkedIn profile."}), 400
-    if _ai_rate_limited(session["email"]):
-        return jsonify({"success": False, "message": "Too many lookups. Please try again later."}), 429
-    upload = request.files.get("file")
-    raw_text_for_llm = ""
-    try:
-        if upload and upload.filename:
-            raw = upload.read(5 * 1024 * 1024 + 1)
-            if len(raw) > 5 * 1024 * 1024:
-                return jsonify({"success": False, "message": "That file is too large (5 MB maximum)."}), 400
-            if raw[:4] == b"%PDF":
-                return jsonify({"success": False, "message": "That is a PDF - use 'Fill from PDF' for it."}), 400
-            decoded = raw.decode("utf-8", "replace")
-            profile = linkedin_public.parse_html(decoded)
-            raw_text_for_llm = linkedin_public.html_to_text(decoded)
-        else:
-            text = str(data.get("text") or "")[:400000]
-            if len(text.strip()) < 40:
-                return jsonify({"success": False, "message": "Nothing to read yet. Paste the text of your LinkedIn profile page."}), 400
-            is_html = "<html" in text[:2000].lower()
-            profile = linkedin_public.parse_html(text) if is_html else linkedin_public.parse_page_text(text)
-            raw_text_for_llm = linkedin_public.html_to_text(text) if is_html else text
-    except Exception as e:
-        app.logger.error(f"ai_profile_from_linkedin_page failed: {e}")
-        return jsonify({"success": False, "message": "Could not read that page."}), 500
-    role_key = "mentor" if vtype == "1" else "mentee"
-    fields = _li.map_to_fields(profile, role_key)
-    app.logger.info(
-        f"LINKEDIN_PAGE_PARSE user={session['email']} text_len={len(raw_text_for_llm)} "
-        f"regex_fields={list(fields.keys())} preview={raw_text_for_llm[:180].replace(chr(10), ' | ')!r}"
-    )
-    # Fallback to Foundry/Groq AI when regex parser misses modern LinkedIn DOM layout
-    if (not fields or len(fields) < 3) and raw_text_for_llm.strip():
-        llm_data = _li._structure_public_snippet_with_llm(raw_text_for_llm)
-        app.logger.info(f"LINKEDIN_PAGE_LLM user={session['email']} llm_keys={list((llm_data or {}).keys())}")
-        if llm_data:
-            for k, v in llm_data.items():
-                if v and not profile.get(k):
-                    profile[k] = v
-            fields = _li.map_to_fields(profile, role_key)
-    if not fields:
-        _sample_lines = [l.strip() for l in raw_text_for_llm.splitlines() if l.strip()][:25]
-        app.logger.warning(f"LINKEDIN_PAGE_EMPTY user={session['email']} text_len={len(raw_text_for_llm)} first_lines={_sample_lines}")
-        return jsonify({"success": False, "message": "No profile details could be found in that. Make sure it is your LinkedIn "
-                                                     "profile page (with Experience / Education showing)."}), 422
-    url = profile.get("linkedin_url") or ""
-    if url.startswith("https://www.linkedin.com/in/"):
-        fields["linkedin_link"] = url
-    app.logger.info(f"LINKEDIN_PAGE_IMPORT user={session['email']} fields={len(fields)}")
-    return jsonify({"success": True, "fields": fields})
-
-
-@app.route("/linkedin_import")
-def linkedin_import_page():
-    """Landing page for the bookmarklet: shows what the user's own LinkedIn tab sent, asks to confirm."""
-    if "email" not in session or str(session.get("user_type", "")) not in ("1", "2"):
-        return redirect(url_for("signin"))
-    edit_url = url_for("editmentorprofile") if str(session.get("user_type")) == "1" else url_for("editmenteeprofile")
-    return render_template("components/linkedin_import.html", edit_url=edit_url)
 
 
 _VOICE_FORMS_BY_TYPE = {
@@ -17736,6 +17610,14 @@ def _profile_quality_errors(form, kind):
     pc = (form.get("postal_code") or "").strip()
     if pc and not re.match(r"^[A-Za-z0-9][A-Za-z0-9 \-]{2,9}$", pc):
         errors.append("Postal code is not valid.")
+    if not errors:
+        filled_for_ai = {
+            key: (form.get(key) or "").strip()
+            for key in _PROFILE_TEXT_FIELDS.get(kind, {})
+            if (form.get(key) or "").strip() and (form.get(key) or "").strip().lower() != "other"
+        }
+        if filled_for_ai:
+            errors.extend(_ai.validate_profile_data_with_ai(filled_for_ai, kind))
     return errors
 
 

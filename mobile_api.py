@@ -6041,38 +6041,6 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
             "status": "queued"
         })
 
-    @api_bp.route("/ai/profile_from_linkedin_url", methods=["POST"])
-    def api_profile_from_linkedin_url():
-        user = get_current_user_from_req(User)
-        if not user or str(user.user_type) not in ("1", "2"):
-            return jsonify({"success": False, "message": "Unauthorized"}), 401
-        data = request.get_json(silent=True) or request.form or {}
-        if str(data.get("own_profile")).lower() not in ("1", "true", "yes", "on"):
-            return jsonify({"success": False, "message": "Please confirm this is your own LinkedIn profile."}), 400
-        import linkedin_provider as _li
-        if not _li.is_configured():
-            return jsonify({
-                "success": False,
-                "message": "Filling from a link isn't available on this server yet. Please upload your LinkedIn PDF instead."
-            }), 503
-        try:
-            url = _li.normalize_url(data.get("url"))
-        except _li.LinkedInError as e:
-            return jsonify({"success": False, "message": str(e)}), e.status
-        try:
-            profile = _li.fetch_profile(url)
-        except _li.LinkedInPublicLimitedError as e:
-            return jsonify({"success": True, "partial": True, "message": str(e), "fields": {"linkedin_link": url}})
-        except _li.LinkedInError as e:
-            return jsonify({"success": False, "message": str(e)}), e.status
-        except Exception:
-            return jsonify({"success": False, "message": "Could not look up that profile."}), 500
-        fields = _li.map_to_fields(profile, "mentor" if str(user.user_type) == "1" else "mentee")
-        if not fields:
-            return jsonify({"success": True, "partial": True, "message": "LinkedIn link saved! Upload PDF to fill remaining details.", "fields": {"linkedin_link": url}})
-        fields["linkedin_link"] = url
-        return jsonify({"success": True, "fields": fields})
-
     @api_bp.route("/ai/profile_from_linkedin", methods=["POST"])
     def api_profile_from_linkedin_pdf():
         user = get_current_user_from_req(User)
@@ -6080,21 +6048,22 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
             return jsonify({"success": False, "message": "Unauthorized"}), 401
         file = request.files.get("file")
         if not file or not file.filename:
-            return jsonify({"success": False, "message": "Choose your LinkedIn PDF first."}), 400
-        pdf_bytes = file.read(5 * 1024 * 1024 + 1)
-        if len(pdf_bytes) > 5 * 1024 * 1024:
-            return jsonify({"success": False, "message": "PDF is too large (5 MB maximum)."}), 400
-        if not pdf_bytes.startswith(b"%PDF"):
-            return jsonify({"success": False, "message": "That is not a PDF file."}), 400
+            return jsonify({"success": False, "message": "Choose a document (PDF, DOCX, TXT, etc.) first."}), 400
         import ai_service as _ai
+        ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+        if ext not in _ai.SUPPORTED_DOC_EXTS:
+            return jsonify({"success": False, "message": "Unsupported file type. Upload PDF, DOCX, DOC, TXT, MD, RTF, CSV, or HTML."}), 400
+        doc_bytes = file.read(5 * 1024 * 1024 + 1)
+        if len(doc_bytes) > 5 * 1024 * 1024:
+            return jsonify({"success": False, "message": "Document is too large (5 MB maximum)."}), 400
         try:
-            fields = _ai.extract_profile_from_pdf(pdf_bytes, "mentor" if str(user.user_type) == "1" else "mentee")
+            fields = _ai.extract_profile_from_document(doc_bytes, file.filename, "mentor" if str(user.user_type) == "1" else "mentee")
         except _ai.AIError as e:
             return jsonify({"success": False, "message": str(e)}), 502
         except Exception:
-            return jsonify({"success": False, "message": "Could not read the PDF."}), 500
+            return jsonify({"success": False, "message": "Could not read that document."}), 500
         if not fields:
-            return jsonify({"success": False, "message": "No profile details could be found in that PDF."}), 422
+            return jsonify({"success": False, "message": "No profile details could be found in that document."}), 422
         return jsonify({"success": True, "fields": fields})
 
     @api_bp.route("/ai/health", methods=["GET"])
