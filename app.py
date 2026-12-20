@@ -24097,6 +24097,7 @@ def _apply_referral_from_form(user, form):
     referral = SellerReferral(user_id=user.id, seller_id=seller_profile.user_id, status="pending",
                               auto_coupon_request=wants_auto)
     db.session.add(referral)
+    session.pop("partner_ref_id", None)
     return referral
 
 
@@ -24390,6 +24391,63 @@ def seller_account():
         shops=_seller_shops(seller.id),
         completion=pct,
         missing=missing,
+    )
+
+
+MENTOR_POSTER_DISCOUNTS = (5, 10, 15, 20)
+
+
+def _partner_join_url(partner_user_id):
+    """The link printed (as a QR) on a partner's counter poster."""
+    return f"{_public_base_url()}/join/{int(partner_user_id)}"
+
+
+@app.route("/join/<int:partner_id>")
+def partner_join(partner_id):
+    """Landing point of a partner's poster QR. Remembers which partner sent the
+    visitor so the referral is pre-selected when they fill in their profile."""
+    if not SellerProfile.query.filter_by(user_id=partner_id).first():
+        flash("That partner link is not valid any more.", "error")
+        return redirect(url_for("signup"))
+    session["partner_ref_id"] = partner_id
+    if "email" in session and "user_type" in session:
+        flash("Open your profile and choose this partner under 'Were you referred by a Partner?'.", "info")
+        return redirect(url_for("home"))
+    return redirect(url_for("signup"))
+
+
+@app.route("/partner/poster")
+def seller_poster():
+    """Print-ready A5 (half A4) counter poster with this partner's name, logo and QR."""
+    import base64
+    seller = _seller_or_none()
+    if not seller:
+        return redirect(url_for("signin"))
+    profile = _ensure_seller_profile(seller)
+
+    try:
+        discount = int(request.args.get("discount", MENTOR_POSTER_DISCOUNTS[0]))
+    except (TypeError, ValueError):
+        discount = MENTOR_POSTER_DISCOUNTS[0]
+    if discount not in MENTOR_POSTER_DISCOUNTS:
+        discount = MENTOR_POSTER_DISCOUNTS[0]
+
+    join_url = _partner_join_url(seller.id)
+    qr_png = _coupon_qr_png(join_url, box_size=12, border=2).getvalue()
+    pic = profile.profile_picture or ""
+    logo_url = (pic if pic.startswith("http")
+                else url_for("static", filename="uploads/" + pic)) if pic else ""
+    return render_template(
+        "seller/seller_poster.html",
+        show_sidebar=True,
+        seller=seller,
+        profile=profile,
+        discount=discount,
+        discount_options=MENTOR_POSTER_DISCOUNTS,
+        join_url=join_url,
+        join_display=join_url.split("://", 1)[-1],
+        qr_data_uri="data:image/png;base64," + base64.b64encode(qr_png).decode("ascii"),
+        logo_url=logo_url,
     )
 
 

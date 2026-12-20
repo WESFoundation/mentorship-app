@@ -1,0 +1,168 @@
+{% extends "base2.html" %}
+{% block user %}Partner{% endblock %}
+{% block title %}Counter Poster{% endblock %}
+{% block content %}
+<style>
+  /* ---- The poster itself: A5 portrait = exactly half of an A4 sheet ---- */
+  #poster {
+    width: 148mm; height: 210mm; box-sizing: border-box; position: relative; overflow: hidden;
+    background: #fff; color: #0f172a; font-family: "Segoe UI", Arial, sans-serif;
+    border: 1px solid #e2e8f0; box-shadow: 0 10px 30px rgba(15,23,42,.12);
+    display: flex; flex-direction: column;
+  }
+  #poster .p-top { background: #1e3a8a; color: #fff; padding: 7mm 9mm 6mm; display: flex; align-items: center; gap: 4mm; }
+  #poster .p-logo { width: 17mm; height: 17mm; border-radius: 50%; object-fit: cover; background: #fff; border: 1.2mm solid #fff; flex: none; }
+  #poster .p-logo-fallback { width: 17mm; height: 17mm; border-radius: 50%; background: #f59e0b; color: #fff; font-weight: 800; font-size: 20pt; display: flex; align-items: center; justify-content: center; flex: none; border: 1.2mm solid #fff; }
+  #poster .p-shop { font-size: 15pt; font-weight: 800; line-height: 1.1; }
+  #poster .p-sub { font-size: 8.5pt; opacity: .85; margin-top: 1mm; }
+  #poster .p-body { padding: 6mm 9mm 0; flex: 1; }
+  #poster h2 { font-size: 21pt; line-height: 1.08; font-weight: 800; margin: 0; color: #1e3a8a; }
+  #poster .p-lead { font-size: 10pt; line-height: 1.4; color: #334155; margin: 2.5mm 0 0; }
+  #poster .p-offers { display: flex; gap: 3mm; margin-top: 4.5mm; }
+  #poster .p-offer { flex: 1; border-radius: 3mm; padding: 3.2mm 3.5mm; }
+  #poster .p-offer.mentor { background: #fef3c7; border: .5mm solid #f59e0b; }
+  #poster .p-offer.voucher { background: #dcfce7; border: .5mm solid #16a34a; }
+  #poster .p-offer .big { font-size: 20pt; font-weight: 800; line-height: 1; }
+  #poster .p-offer.mentor .big { color: #b45309; }
+  #poster .p-offer.voucher .big { color: #15803d; }
+  #poster .p-offer .lbl { font-size: 8.5pt; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 1mm; color: #475569; }
+  #poster .p-offer .txt { font-size: 8.5pt; line-height: 1.3; margin-top: 1.2mm; color: #334155; }
+  #poster .p-steps { margin: 4.5mm 0 0; padding: 0; list-style: none; counter-reset: s; }
+  #poster .p-steps li { counter-increment: s; position: relative; padding-left: 8mm; font-size: 9.5pt; line-height: 1.3; margin-bottom: 2mm; color: #1e293b; }
+  #poster .p-steps li::before { content: counter(s); position: absolute; left: 0; top: -.3mm; width: 5.5mm; height: 5.5mm; border-radius: 50%; background: #1e3a8a; color: #fff; font-weight: 700; font-size: 8.5pt; text-align: center; line-height: 5.5mm; }
+  #poster .p-scan { display: flex; align-items: center; gap: 5mm; margin: 2mm 9mm 0; padding: 4mm; border: .6mm dashed #1e3a8a; border-radius: 4mm; background: #f8fafc; }
+  #poster .p-qr { width: 46mm; height: 46mm; image-rendering: pixelated; flex: none; background: #fff; }
+  #poster .p-scan .t1 { font-size: 14pt; font-weight: 800; color: #1e3a8a; line-height: 1.1; }
+  #poster .p-scan .t2 { font-size: 8.5pt; color: #475569; margin-top: 1.5mm; line-height: 1.35; }
+  #poster .p-scan .url { font-size: 7.5pt; color: #64748b; margin-top: 2mm; word-break: break-all; }
+  #poster .p-foot { margin-top: auto; padding: 3mm 9mm 4.5mm; display: flex; align-items: center; justify-content: space-between; gap: 3mm; }
+  #poster .p-foot img { height: 15mm; width: 15mm; object-fit: contain; }
+  #poster .p-foot .f1 { font-size: 7.5pt; color: #475569; line-height: 1.3; }
+  #poster .p-foot .f1 b { color: #1e3a8a; }
+  #poster .p-fine { font-size: 6.2pt; color: #94a3b8; line-height: 1.3; padding: 0 9mm 3mm; }
+
+  /* ---- Printing: only the poster, on a half-A4 (A5) page ---- */
+  @page { size: A5 portrait; margin: 0; }
+  @media print {
+    html, body { background: #fff !important; }
+    body * { visibility: hidden !important; }
+    #poster, #poster * { visibility: visible !important; }
+    #poster { position: fixed; left: 0; top: 0; border: 0; box-shadow: none; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+</style>
+
+<div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+  <div class="flex flex-wrap items-start justify-between gap-4 mb-6">
+    <div>
+      <h1 class="text-2xl font-bold text-slate-900">Counter Poster</h1>
+      <p class="text-sm text-slate-500 mt-1 max-w-xl">
+        A ready-made half-page poster with your shop's name, logo and QR code. Print it, put it on your counter,
+        and invite customers to become mentors.
+      </p>
+    </div>
+  </div>
+
+  <div class="grid lg:grid-cols-[1fr_auto] gap-8 items-start">
+    <div class="space-y-5 order-2 lg:order-1">
+      <form method="get" class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div>
+          <label for="discount" class="block text-sm font-semibold text-slate-700 mb-1">Mentor discount you offer at your shop</label>
+          <select id="discount" name="discount" onchange="this.form.submit()"
+                  class="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm bg-white">
+            {% for d in discount_options %}
+            <option value="{{ d }}" {% if d == discount %}selected{% endif %}>Up to {{ d }}% off</option>
+            {% endfor %}
+          </select>
+          <p class="text-xs text-slate-500 mt-1">Only print a rate you are happy to honour at your counter.</p>
+        </div>
+      </form>
+
+      <div class="rounded-xl border border-slate-200 bg-white p-5">
+        <button type="button" onclick="window.print()"
+                class="w-full px-5 py-3 rounded-lg bg-amber-600 text-white text-sm font-semibold hover:bg-amber-700">
+          Print / Save as PDF
+        </button>
+        <ul class="text-xs text-slate-500 mt-3 space-y-1 list-disc pl-4">
+          <li>In the print window choose <strong>Save as PDF</strong> to keep a file, or your printer to print directly.</li>
+          <li>Paper size: <strong>A5</strong> (half of an A4 sheet). On A4 paper, print two to a sheet or cut it in half.</li>
+          <li>Turn on <strong>Background graphics</strong> so the colours print.</li>
+        </ul>
+      </div>
+
+      {% if not profile.shop_name or not logo_url %}
+      <div class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+        {% if not profile.shop_name %}Add your <strong>shop name</strong>{% endif %}{% if not profile.shop_name and not logo_url %} and {% endif %}{% if not logo_url %}upload your <strong>logo</strong> (profile picture){% endif %}
+        so the poster carries your branding.
+        <a href="{{ url_for('seller_profile') }}" class="underline font-semibold">Edit profile</a>
+      </div>
+      {% endif %}
+
+      <div class="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">
+        <p class="font-semibold text-slate-800 mb-1">How it works</p>
+        <p>Customers scan the QR code, sign up, and your shop is pre-selected as the partner who referred them. Once their
+        profile is complete they can request the &euro;5 voucher, and you can follow everyone you referred under
+        <a class="underline" href="{{ url_for('seller_dashboard', tab='referrals') }}">Referred People</a>.</p>
+      </div>
+    </div>
+
+    <div class="order-1 lg:order-2 overflow-x-auto pb-2">
+      <div id="poster">
+        <div class="p-top">
+          {% if logo_url %}
+          <img class="p-logo" src="{{ logo_url }}" alt="">
+          {% else %}
+          <div class="p-logo-fallback">{{ (profile.display_name or 'P')[:1]|upper }}</div>
+          {% endif %}
+          <div>
+            <div class="p-shop">{{ profile.display_name }}</div>
+            <div class="p-sub">{% if profile.city %}{{ profile.city }}{% if profile.country %}, {{ profile.country }}{% endif %}{% else %}Proud partner of WES Lux{% endif %}</div>
+          </div>
+        </div>
+
+        <div class="p-body">
+          <h2>Help us raise the next generation.</h2>
+          <p class="p-lead">
+            Every young person is one good conversation away from a new direction. You don't need to be famous or
+            retired &mdash; you just need experience worth sharing. We have teamed up with the
+            <b>WES Lux Foundation for Education</b> to bring students and mentors together in small groups.
+          </p>
+
+          <div class="p-offers">
+            <div class="p-offer mentor">
+              <div class="lbl">Become a mentor</div>
+              <div class="big">up to {{ discount }}% off</div>
+              <div class="txt">extra discount here at {{ profile.display_name }} when you mentor with us.</div>
+            </div>
+            <div class="p-offer voucher">
+              <div class="lbl">Sign up today</div>
+              <div class="big">&euro;5 voucher</div>
+              <div class="txt">request yours after signing up and use it on your next order here.</div>
+            </div>
+          </div>
+
+          <ol class="p-steps">
+            <li><b>Scan</b> the QR code below with your phone camera.</li>
+            <li><b>Sign up</b> and complete your mentor profile, choosing {{ profile.display_name }} as the shop that invited you.</li>
+            <li><b>Request your &euro;5 voucher</b> and start guiding students.</li>
+          </ol>
+        </div>
+
+        <div class="p-scan">
+          <img class="p-qr" src="{{ qr_data_uri }}" alt="QR code to join as a mentor">
+          <div>
+            <div class="t1">Scan to become a mentor</div>
+            <div class="t2">Share your experience. Change a young person's path.</div>
+            <div class="url">{{ join_display }}</div>
+          </div>
+        </div>
+
+        <div class="p-foot">
+          <div class="f1"><b>WES Lux Foundation for Education</b><br>Small-group mentorship for students</div>
+          <img src="{{ url_for('static', filename='img/logo.jpg') }}" alt="WES Lux">
+        </div>
+        <div class="p-fine">Voucher is requested through the WES Lux mentorship platform once your profile is complete and is redeemable at {{ profile.display_name }} on a future order. Mentor discount is offered by {{ profile.display_name }} and is up to the rate shown.</div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
