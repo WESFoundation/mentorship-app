@@ -24394,7 +24394,9 @@ def seller_account():
     )
 
 
-MENTOR_POSTER_DISCOUNTS = (5, 10, 15, 20)
+# Set by the WES foundation, not by individual partners (override via environment).
+MENTOR_POSTER_DISCOUNT = int(os.environ.get("MENTOR_POSTER_DISCOUNT", "10"))
+MENTOR_PROGRAM_URL = os.environ.get("MENTOR_PROGRAM_URL", "https://www.weslux.lu/programs/mentorship")
 
 
 def _partner_join_url(partner_user_id):
@@ -24405,35 +24407,23 @@ def _partner_join_url(partner_user_id):
 @app.route("/join/<int:partner_id>")
 def partner_join(partner_id):
     """Landing point of a partner's poster QR. Remembers which partner sent the
-    visitor so the referral is pre-selected when they fill in their profile."""
-    if not SellerProfile.query.filter_by(user_id=partner_id).first():
-        flash("That partner link is not valid any more.", "error")
-        return redirect(url_for("signup"))
-    session["partner_ref_id"] = partner_id
-    if "email" in session and "user_type" in session:
-        flash("Open your profile and choose this partner under 'Were you referred by a Partner?'.", "info")
-        return redirect(url_for("home"))
-    return redirect(url_for("signup"))
+    visitor (so they are pre-selected as referrer when the profile is filled in),
+    then sends the visitor on to the public mentorship programme page."""
+    if SellerProfile.query.filter_by(user_id=partner_id).first():
+        session["partner_ref_id"] = partner_id
+    return redirect(MENTOR_PROGRAM_URL)
 
 
 @app.route("/partner/poster")
 def seller_poster():
-    """Print-ready A5 (half A4) counter poster with this partner's name, logo and QR."""
+    """Print-ready A5 (half A4) counter poster; every shop detail comes from the partner's profile."""
     import base64
     seller = _seller_or_none()
     if not seller:
         return redirect(url_for("signin"))
     profile = _ensure_seller_profile(seller)
 
-    try:
-        discount = int(request.args.get("discount", MENTOR_POSTER_DISCOUNTS[0]))
-    except (TypeError, ValueError):
-        discount = MENTOR_POSTER_DISCOUNTS[0]
-    if discount not in MENTOR_POSTER_DISCOUNTS:
-        discount = MENTOR_POSTER_DISCOUNTS[0]
-
-    join_url = _partner_join_url(seller.id)
-    qr_png = _coupon_qr_png(join_url, box_size=12, border=2).getvalue()
+    qr_png = _coupon_qr_png(_partner_join_url(seller.id), box_size=12, border=2).getvalue()
     pic = profile.profile_picture or ""
     logo_url = (pic if pic.startswith("http")
                 else url_for("static", filename="uploads/" + pic)) if pic else ""
@@ -24442,10 +24432,8 @@ def seller_poster():
         show_sidebar=True,
         seller=seller,
         profile=profile,
-        discount=discount,
-        discount_options=MENTOR_POSTER_DISCOUNTS,
-        join_url=join_url,
-        join_display=join_url.split("://", 1)[-1],
+        discount=MENTOR_POSTER_DISCOUNT,
+        program_display=MENTOR_PROGRAM_URL.split("://", 1)[-1].replace("www.", "", 1),
         qr_data_uri="data:image/png;base64," + base64.b64encode(qr_png).decode("ascii"),
         logo_url=logo_url,
     )
