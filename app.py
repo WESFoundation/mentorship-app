@@ -4035,6 +4035,22 @@ register_mobile_api(
     compute_task_progress_status=lambda kind, task_id, mentee_id, mentor_id: compute_task_progress_status(kind, task_id, mentee_id, mentor_id),
     PremiumApplication=PremiumApplication if 'PremiumApplication' in globals() else None,
     ScholarlyApplication=ScholarlyApplication if 'ScholarlyApplication' in globals() else None,
+    MentorSourcingRequest=MentorSourcingRequest if 'MentorSourcingRequest' in globals() else None,
+    ReflectionAttachment=ReflectionAttachment if 'ReflectionAttachment' in globals() else None,
+    InstitutionReflection=InstitutionReflection if 'InstitutionReflection' in globals() else None,
+    check_corporate_email=lambda email, inst: check_corporate_email(email, inst) if 'check_corporate_email' in globals() else False,
+    compute_skills_percentile=lambda uid, ut, prof=None: _compute_skills_percentile(uid, ut, prof) if '_compute_skills_percentile' in globals() else {},
+    holder_coupon_ledger=lambda holder, start, end: _holder_coupon_ledger(holder, start, end) if '_holder_coupon_ledger' in globals() else {},
+    holder_ledger_period=lambda args: _holder_ledger_period(args) if '_holder_ledger_period' in globals() else ("month", datetime.utcnow() - timedelta(days=30), datetime.utcnow(), None),
+    get_meeting_participants=lambda mid: _get_meeting_participants(mid) if '_get_meeting_participants' in globals() else {},
+    save_meeting_participants=lambda mid, pdata: _save_meeting_participants(mid, pdata) if '_save_meeting_participants' in globals() else None,
+    sgm_invite_state=lambda pdata, uid: _sgm_invite_state(pdata, uid) if '_sgm_invite_state' in globals() else "none",
+    validate_profile_fields=lambda data, kind: _validate_profile_fields(data, kind) if '_validate_profile_fields' in globals() else [],
+    FeedbackReport=FeedbackReport if 'FeedbackReport' in globals() else None,
+    partner_join_url=lambda pid: _partner_join_url(pid) if '_partner_join_url' in globals() else f"/join/{int(pid)}",
+    coupon_qr_png=lambda data: _coupon_qr_png(data, box_size=12, border=2).getvalue() if '_coupon_qr_png' in globals() else b"",
+    poster_discount=MENTOR_POSTER_DISCOUNT if 'MENTOR_POSTER_DISCOUNT' in globals() else 10,
+    poster_program_url=MENTOR_PROGRAM_URL if 'MENTOR_PROGRAM_URL' in globals() else "https://www.weslux.lu/programs/mentorship",
     get_supervisor_comparative_analytics=lambda m, me, r: _get_supervisor_comparative_analytics(m, me, r) if '_get_supervisor_comparative_analytics' in globals() else {}
 )
 

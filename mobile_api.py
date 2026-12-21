@@ -304,6 +304,27 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
         except Exception:
             ScholarlyApplication = None
 
+    MentorSourcingRequest = kwargs.get("MentorSourcingRequest")
+    ReflectionAttachment = kwargs.get("ReflectionAttachment")
+    InstitutionReflection = kwargs.get("InstitutionReflection")
+    check_corporate_email_fn = kwargs.get("check_corporate_email")
+    compute_skills_percentile_fn = kwargs.get("compute_skills_percentile")
+    holder_coupon_ledger_fn = kwargs.get("holder_coupon_ledger")
+    holder_ledger_period_fn = kwargs.get("holder_ledger_period")
+    get_meeting_participants_fn = kwargs.get("get_meeting_participants")
+    save_meeting_participants_fn = kwargs.get("save_meeting_participants")
+    sgm_invite_state_fn = kwargs.get("sgm_invite_state")
+    validate_profile_fields_fn = kwargs.get("validate_profile_fields")
+    FeedbackReport = kwargs.get("FeedbackReport")
+    if FeedbackReport is None:
+        try:
+            FeedbackReport = db.Model._decl_class_registry.get("FeedbackReport")
+        except Exception:
+            FeedbackReport = None
+    partner_join_url_fn = kwargs.get("partner_join_url")
+    coupon_qr_png_fn = kwargs.get("coupon_qr_png")
+    poster_discount = kwargs.get("poster_discount", 10)
+    poster_program_url = kwargs.get("poster_program_url", "https://www.weslux.lu/programs/mentorship")
     get_supervisor_comparative_analytics = kwargs.get("get_supervisor_comparative_analytics")
 
     # -------------------------------------------------------------
@@ -788,6 +809,20 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
         if pic_val is not None:
             profile.profile_picture = pic_val
 
+        # Anti-jargon AI profile validation (parity with web commit 069c5125)
+        if validate_profile_fields_fn and data.get("skip_ai_validation") is not True:
+            try:
+                val_errors = validate_profile_fields_fn(data, "mentee")
+                if val_errors:
+                    db.session.rollback()
+                    return jsonify({
+                        "success": False,
+                        "message": val_errors[0],
+                        "errors": val_errors,
+                    }), 400
+            except Exception as val_err:
+                logger.warning("Mentee AI validation skipped: %s", val_err)
+
         try:
             db.session.commit()
             return jsonify({"success": True, "message": "Profile updated successfully"})
@@ -1224,6 +1259,20 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
                     mp.referred_by_seller_id = None
             else:
                 mp.referred_by_seller_id = None
+
+        # Anti-jargon AI profile validation (parity with web commit 069c5125)
+        if validate_profile_fields_fn and data.get("skip_ai_validation") is not True:
+            try:
+                val_errors = validate_profile_fields_fn(data, "mentor")
+                if val_errors:
+                    db.session.rollback()
+                    return jsonify({
+                        "success": False,
+                        "message": val_errors[0],
+                        "errors": val_errors,
+                    }), 400
+            except Exception as val_err:
+                logger.warning("Mentor AI validation skipped: %s", val_err)
 
         try:
             db.session.commit()
@@ -5943,22 +5992,43 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
 
         data = request.get_json(silent=True) or request.form or {}
         title = (data.get("title") or "").strip()
-        discount = (data.get("discount_value") or data.get("discount") or "10%").strip()
+        description = (data.get("description") or "").strip() or None
+        discount = (data.get("discount_label") or data.get("discount_value") or data.get("discount") or "10% off").strip()
         if not title:
             return jsonify({"success": False, "message": "Title required"}), 400
 
         code = _api_generate_coupon_code()
         coupon = MentorCoupon(
             mentor_id=user.id,
+            issued_by_user_id=user.id,
             title=title,
+            description=description,
             code=code,
-            discount_value=discount,
-            is_active=True,
+            discount_label=discount,
+            status="active",
             created_at=datetime.utcnow()
         )
         db.session.add(coupon)
+        db.session.flush()
+        if CouponAssignment:
+            try:
+                db.session.add(CouponAssignment(coupon_id=coupon.id, user_id=user.id, assigned_by=user.id))
+            except Exception:
+                pass
         db.session.commit()
-        return jsonify({"success": True, "message": "Coupon created", "coupon": coupon.to_dict() if hasattr(coupon, 'to_dict') else {"id": coupon.id, "code": code}})
+        return jsonify({
+            "success": True,
+            "message": "Coupon created",
+            "coupon": coupon.to_dict() if hasattr(coupon, 'to_dict') else {
+                "id": coupon.id,
+                "code": code,
+                "title": title,
+                "description": description or "",
+                "discount_label": discount,
+                "status": "active",
+                "created_at": coupon.created_at.isoformat() if coupon.created_at else None,
+            }
+        })
 
     # ==========================================
     # CLOUD AUDIO QUEUE & AI ENHANCEMENT ROUTES
@@ -6137,6 +6207,1146 @@ def register_mobile_api(app, db, User, MentorProfile, MenteeProfile, Institution
             })
 
         return jsonify({"success": True, "participants": results})
+
+    # ==========================================
+    # PHASE 1 PARITY ENDPOINTS (FLUTTER <-> FLASK)
+    # ==========================================
+
+    @api_bp.route("/auth/google", methods=["POST"])
+    def api_auth_google():
+        """OAuth Google sign-in alias matching Flutter LoginScreen."""
+        data = request.get_json(silent=True) or {}
+        email = (data.get("email") or "").strip().lower()
+        name = (data.get("name") or "").strip()
+        if not email:
+            return jsonify({"success": False, "message": "Google email is required."}), 400
+        user = User.query.filter_by(email=email).first()
+        if not user:
+            return jsonify({
+                "success": False,
+                "message": f"No registered account found with {email}. Please sign up first."
+            }), 404
+        if name and not user.name:
+            user.name = name
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+        session["email"] = user.email
+        session["user_type"] = str(user.user_type)
+        return jsonify({
+            "success": True,
+            "token": user.email,
+            "user": {
+                "id": user.id,
+                "name": user.name,
+                "email": user.email,
+                "role": str(user.user_type),
+                "is_corporate": bool(getattr(user, "is_corporate", False)),
+            }
+        })
+
+    @api_bp.route("/check_corporate_email", methods=["POST"])
+    def api_check_corporate_email():
+        data = request.get_json(silent=True) or {}
+        email = (data.get("email") or "").strip().lower()
+        inst_name = (data.get("institution_name") or "").strip()
+        if not email or not inst_name:
+            return jsonify({"success": False, "is_corporate": False, "reason": "Missing email or institution name"}), 400
+        inst = Institution.query.filter(func.lower(Institution.name) == inst_name.lower()).first() if Institution else None
+        if not inst or not getattr(inst, "email_domain", None):
+            return jsonify({"success": True, "is_corporate": False, "reason": "No email domain set", "email_domain": ""})
+        expected = (inst.email_domain or "").strip().lower().lstrip("@")
+        is_corp = bool(check_corporate_email_fn(email, inst)) if check_corporate_email_fn else email.endswith(f"@{expected}")
+        return jsonify({
+            "success": True,
+            "is_corporate": is_corp,
+            "email_domain": expected,
+            "reason": "" if is_corp else f"Email domain does not match {expected}",
+        })
+
+    @api_bp.route("/parent_consent/<token>", methods=["GET", "POST"])
+    def api_parent_consent(token):
+        profile = MenteeProfile.query.filter_by(parent_consent_token=token).first() if MenteeProfile else None
+        if not profile:
+            return jsonify({"success": False, "message": "Invalid or expired consent token."}), 404
+        mentee = User.query.get(profile.user_id)
+        if not mentee:
+            return jsonify({"success": False, "message": "Mentee not found."}), 404
+        if request.method == "POST":
+            data = request.get_json(silent=True) or request.form or {}
+            action = (data.get("action") or "").strip().lower()
+            if action not in ("approve", "reject"):
+                return jsonify({"success": False, "message": "Action must be 'approve' or 'reject'."}), 400
+            if profile.parent_consent_status in ("approved", "rejected"):
+                return jsonify({
+                    "success": True,
+                    "status": profile.parent_consent_status,
+                    "mentee_name": mentee.name,
+                    "consent_date": profile.parent_consent_date.isoformat() if profile.parent_consent_date else None,
+                    "message": f"Consent was already {profile.parent_consent_status}.",
+                })
+            profile.parent_consent_status = "approved" if action == "approve" else "rejected"
+            profile.parent_consent_date = datetime.utcnow()
+            db.session.commit()
+            return jsonify({
+                "success": True,
+                "status": profile.parent_consent_status,
+                "mentee_name": mentee.name,
+                "consent_date": profile.parent_consent_date.isoformat(),
+                "message": f"Consent {profile.parent_consent_status} successfully.",
+            })
+        return jsonify({
+            "success": True,
+            "status": profile.parent_consent_status or "pending",
+            "mentee_name": mentee.name,
+            "mentee_email": mentee.email,
+            "parent_name": getattr(profile, "parent_name", "") or "",
+            "parent_email": getattr(profile, "parent_email", "") or "",
+            "consent_date": profile.parent_consent_date.isoformat() if getattr(profile, "parent_consent_date", None) else None,
+        })
+
+    @api_bp.route("/meetings/<int:meeting_id>/cancel", methods=["POST"])
+    def api_cancel_meeting(meeting_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        meeting = db.session.get(MeetingRequest, meeting_id)
+        if not meeting:
+            return jsonify({"success": False, "message": "Meeting not found"}), 404
+        utype = str(user.user_type)
+        is_owner = meeting.requested_to_id == user.id or meeting.requester_id == user.id
+        if not is_owner and utype not in ("0", "3"):
+            return jsonify({"success": False, "message": "Permission denied"}), 403
+        data = request.get_json(silent=True) or {}
+        reason = (data.get("reason") or "Cancelled").strip()
+        if meeting.status == "cancelled":
+            return jsonify({"success": False, "message": "Meeting is already cancelled"}), 400
+        meeting.status = "cancelled"
+        if hasattr(meeting, "reschedule_reason"):
+            meeting.reschedule_reason = reason
+        if hasattr(meeting, "rescheduled_at"):
+            meeting.rescheduled_at = datetime.utcnow()
+        if hasattr(meeting, "rescheduled_by_id"):
+            meeting.rescheduled_by_id = user.id
+        db.session.commit()
+        return jsonify({"success": True, "message": "Meeting cancelled successfully"})
+
+    @api_bp.route("/meetings/<int:meeting_id>/reschedule", methods=["POST"])
+    def api_reschedule_meeting(meeting_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        meeting = db.session.get(MeetingRequest, meeting_id)
+        if not meeting:
+            return jsonify({"success": False, "message": "Meeting not found"}), 404
+        utype = str(user.user_type)
+        is_owner = meeting.requested_to_id == user.id or meeting.requester_id == user.id
+        if not is_owner and utype not in ("0", "3"):
+            return jsonify({"success": False, "message": "Permission denied"}), 403
+        data = request.get_json(silent=True) or {}
+        new_date_str = (data.get("new_date") or "").strip()
+        new_time_str = (data.get("new_time") or "").strip()
+        reason = (data.get("reason") or "").strip()
+        if not new_date_str or not new_time_str:
+            return jsonify({"success": False, "message": "Please provide new date and time"}), 400
+        try:
+            new_date = datetime.strptime(new_date_str[:10], "%Y-%m-%d").date()
+            try:
+                new_time = datetime.strptime(new_time_str, "%H:%M").time()
+            except ValueError:
+                new_time = datetime.strptime(new_time_str, "%H:%M:%S").time()
+        except ValueError:
+            return jsonify({"success": False, "message": "Invalid date or time format"}), 400
+        if meeting.meeting_date and meeting.meeting_time:
+            orig_dt = datetime.combine(meeting.meeting_date, meeting.meeting_time)
+            hrs = (orig_dt - datetime.now()).total_seconds() / 3600.0
+            if 0 < hrs <= 8 and not reason:
+                return jsonify({
+                    "success": False,
+                    "urgent": True,
+                    "message": "Reason is required when rescheduling within 8 hours of the meeting",
+                }), 400
+        if hasattr(meeting, "original_date") and not meeting.original_date:
+            meeting.original_date = meeting.meeting_date
+        if hasattr(meeting, "original_time") and not meeting.original_time:
+            meeting.original_time = meeting.meeting_time
+        meeting.meeting_date = new_date
+        meeting.meeting_time = new_time
+        meeting.status = "rescheduled"
+        if hasattr(meeting, "reschedule_reason"):
+            meeting.reschedule_reason = reason
+        if hasattr(meeting, "rescheduled_at"):
+            meeting.rescheduled_at = datetime.utcnow()
+        if hasattr(meeting, "rescheduled_by_id"):
+            meeting.rescheduled_by_id = user.id
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": "Meeting rescheduled successfully",
+            "meeting_date": new_date.isoformat(),
+            "meeting_time": new_time.strftime("%H:%M"),
+        })
+
+    @api_bp.route("/mentor/availability", methods=["GET", "POST"])
+    def api_mentor_availability():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if request.method == "GET":
+            mentor_id = request.args.get("mentor_id", type=int) or user.id
+            mp = MentorProfile.query.filter_by(user_id=mentor_id).first() if MentorProfile else None
+            return jsonify({"success": True, "availability": (mp.availability or "") if mp else ""})
+        data = request.get_json(silent=True) or {}
+        avail = (data.get("availability") or "").strip()
+        mp = MentorProfile.query.filter_by(user_id=user.id).first() if MentorProfile else None
+        if not mp:
+            return jsonify({"success": False, "message": "Mentor profile not found"}), 404
+        mp.availability = avail
+        db.session.commit()
+        return jsonify({"success": True, "availability": mp.availability, "message": "Availability updated"})
+
+    @api_bp.route("/sgm/<int:meeting_id>/join", methods=["POST"])
+    def api_sgm_join(meeting_id):
+        user = get_current_user_from_req(User)
+        if not user or str(user.user_type) != "2":
+            return jsonify({"success": False, "message": "Only mentees can request to join an SGM session."}), 403
+        meeting = db.session.get(MeetingRequest, meeting_id)
+        if not meeting:
+            return jsonify({"success": False, "message": "Meeting not found"}), 404
+        pdata = get_meeting_participants_fn(meeting.id) if get_meeting_participants_fn else {}
+        state = sgm_invite_state_fn(pdata, user.id) if sgm_invite_state_fn else "pending"
+        if state in ("approved", "rejected", "requested"):
+            return jsonify({"success": False, "state": state, "message": f"Request status is already {state}."}), 400
+        if state == "none":
+            return jsonify({"success": False, "message": "You were not invited to this session."}), 403
+        requested = [int(x) for x in (pdata.get("requested_mentee_ids") or [])]
+        if user.id not in requested:
+            requested.append(user.id)
+        pdata["requested_mentee_ids"] = requested
+        if save_meeting_participants_fn:
+            save_meeting_participants_fn(meeting.id, pdata)
+        return jsonify({"success": True, "state": "requested", "message": "Request sent. Waiting for coordinator approval."})
+
+    @api_bp.route("/sgm/<int:meeting_id>/review", methods=["POST"])
+    def api_sgm_review(meeting_id):
+        user = get_current_user_from_req(User)
+        if not user or str(user.user_type) not in ("0", "3"):
+            return jsonify({"success": False, "message": "Only coordinators can review SGM requests."}), 403
+        meeting = db.session.get(MeetingRequest, meeting_id)
+        if not meeting:
+            return jsonify({"success": False, "message": "Meeting not found"}), 404
+        data = request.get_json(silent=True) or {}
+        mentee_id = data.get("mentee_id")
+        decision = (data.get("decision") or "").strip().lower()
+        if not mentee_id or decision not in ("approve", "reject"):
+            return jsonify({"success": False, "message": "mentee_id and decision ('approve'|'reject') are required."}), 400
+        uid = int(mentee_id)
+        pdata = get_meeting_participants_fn(meeting.id) if get_meeting_participants_fn else {}
+        requested = [int(x) for x in (pdata.get("requested_mentee_ids") or []) if int(x) != uid]
+        pending = [int(x) for x in (pdata.get("pending_mentee_ids") or []) if int(x) != uid]
+        approved = [int(x) for x in (pdata.get("approved_mentee_ids") or pdata.get("mentee_ids") or [])]
+        rejected = [int(x) for x in (pdata.get("rejected_mentee_ids") or [])]
+        if decision == "approve":
+            if uid not in approved:
+                approved.append(uid)
+            rejected = [x for x in rejected if x != uid]
+        else:
+            if uid not in rejected:
+                rejected.append(uid)
+            approved = [x for x in approved if x != uid]
+        pdata["requested_mentee_ids"] = requested
+        pdata["pending_mentee_ids"] = pending
+        pdata["approved_mentee_ids"] = approved
+        pdata["rejected_mentee_ids"] = rejected
+        if save_meeting_participants_fn:
+            save_meeting_participants_fn(meeting.id, pdata)
+        return jsonify({"success": True, "decision": decision, "message": f"SGM request {decision}d."})
+
+    @api_bp.route("/tasks/create", methods=["POST"])
+    def api_tasks_create():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not PersonalTask:
+            return jsonify({"success": False, "message": "PersonalTask model unavailable"}), 500
+        data = request.get_json(silent=True) or {}
+        title = (data.get("title") or "").strip()
+        if not title:
+            return jsonify({"success": False, "message": "Task title is required"}), 400
+        utype = str(user.user_type)
+        mentee_id = int(data.get("mentee_id")) if data.get("mentee_id") else (user.id if utype == "2" else None)
+        mentor_id = int(data.get("mentor_id")) if data.get("mentor_id") else (user.id if utype == "1" else None)
+        if not mentee_id:
+            return jsonify({"success": False, "message": "mentee_id is required"}), 400
+        due_date = None
+        if data.get("due_date"):
+            try:
+                due_date = datetime.strptime(str(data["due_date"])[:10], "%Y-%m-%d").date()
+            except ValueError:
+                pass
+        task = PersonalTask(
+            title=title,
+            description=(data.get("description") or "").strip(),
+            mentee_id=mentee_id,
+            mentor_id=mentor_id,
+            priority=(data.get("priority") or "medium").lower(),
+            due_date=due_date,
+        )
+        if hasattr(task, "category") and data.get("category"):
+            task.category = str(data["category"]).strip()
+        db.session.add(task)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Task created successfully", "task_id": task.id, "task_type": "personal"})
+
+    @api_bp.route("/tasks/<task_type>/<int:task_id>/rate", methods=["GET", "POST"])
+    def api_task_rate(task_type, task_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not TaskRating:
+            return jsonify({"success": False, "message": "TaskRating model unavailable"}), 500
+        if task_type not in ("master", "personal"):
+            return jsonify({"success": False, "message": "Invalid task_type"}), 400
+        existing = TaskRating.query.filter_by(task_type=task_type, task_id=task_id).order_by(TaskRating.id.desc()).first()
+        if request.method == "GET":
+            if not existing:
+                return jsonify({"success": True, "rating": None})
+            return jsonify({
+                "success": True,
+                "rating": {
+                    "id": existing.id,
+                    "rating": existing.rating,
+                    "feedback": getattr(existing, "feedback", "") or "",
+                    "strengths": getattr(existing, "strengths", "") or "",
+                    "improvements": getattr(existing, "improvements", "") or "",
+                    "created_at": existing.created_at.isoformat() if getattr(existing, "created_at", None) else None,
+                }
+            })
+        data = request.get_json(silent=True) or {}
+        try:
+            score = max(1, min(5, int(data.get("rating", 0))))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Rating must be 1 to 5"}), 400
+        if existing:
+            existing.rating = score
+            if hasattr(existing, "feedback") and "feedback" in data:
+                existing.feedback = (data.get("feedback") or "").strip()
+            if hasattr(existing, "strengths") and "strengths" in data:
+                existing.strengths = (data.get("strengths") or "").strip()
+            if hasattr(existing, "improvements") and "improvements" in data:
+                existing.improvements = (data.get("improvements") or "").strip()
+        else:
+            mentee_id = data.get("mentee_id")
+            if not mentee_id and task_type == "personal" and PersonalTask:
+                pt = db.session.get(PersonalTask, task_id)
+                mentee_id = pt.mentee_id if pt else None
+            row = TaskRating(
+                task_type=task_type,
+                task_id=task_id,
+                mentor_id=user.id,
+                mentee_id=mentee_id or user.id,
+                rating=score,
+            )
+            if hasattr(row, "feedback"):
+                row.feedback = (data.get("feedback") or "").strip()
+            if hasattr(row, "strengths"):
+                row.strengths = (data.get("strengths") or "").strip()
+            if hasattr(row, "improvements"):
+                row.improvements = (data.get("improvements") or "").strip()
+            db.session.add(row)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Task rated successfully", "status": "rated"})
+
+    @api_bp.route("/reflection_attachments/<task_type>/<int:task_id>", methods=["GET", "POST"])
+    def api_reflection_attachments(task_type, task_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not ReflectionAttachment:
+            return jsonify({"success": True, "attachments": [], "institution_feedback": None})
+        if task_type not in ("master", "personal"):
+            return jsonify({"success": False, "message": "Invalid task_type"}), 400
+        if request.method == "GET":
+            rows = ReflectionAttachment.query.filter_by(task_type=task_type, task_id=task_id).order_by(ReflectionAttachment.created_at.desc()).all()
+            attachments = []
+            for a in rows:
+                ext = (a.file_name.rsplit(".", 1)[-1].lower() if "." in (a.file_name or "") else "")
+                attachments.append({
+                    "id": a.id,
+                    "task_type": a.task_type,
+                    "task_id": a.task_id,
+                    "role": a.role,
+                    "uploader": a.uploader.name if getattr(a, "uploader", None) else "",
+                    "file_name": a.file_name,
+                    "is_image": ext in ("png", "jpg", "jpeg", "gif", "webp"),
+                    "is_audio": (a.content_type or "").startswith("audio/"),
+                    "size": a.size or 0,
+                    "storage": a.storage,
+                    "url": f"/api/reflection_attachments/{a.id}/file",
+                    "teams_url": a.web_url if a.storage == "teams" else None,
+                    "can_delete": (a.uploader_id == user.id or str(user.user_type) == "0"),
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                })
+            inst_fb = None
+            if InstitutionReflection:
+                ir = InstitutionReflection.query.filter_by(task_type=task_type, task_id=task_id).order_by(InstitutionReflection.created_at.desc()).first()
+                if ir:
+                    inst_fb = ir.to_dict()
+            return jsonify({"success": True, "attachments": attachments, "institution_feedback": inst_fb})
+        # POST upload
+        f = request.files.get("file")
+        if not f or not f.filename:
+            return jsonify({"success": False, "message": "No file uploaded"}), 400
+        raw = f.read(10 * 1024 * 1024 + 1)
+        if len(raw) > 10 * 1024 * 1024:
+            return jsonify({"success": False, "message": "File too large (10 MB max)"}), 400
+        role_map = {"1": "mentor", "2": "mentee", "3": "institution", "0": "admin"}
+        role = role_map.get(str(user.user_type), "mentee")
+        safe_name = f"{role}_{task_type}{task_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{os.path.basename(f.filename)}"
+        local_dir = os.path.join(app.instance_path, "reflection_uploads")
+        os.makedirs(local_dir, exist_ok=True)
+        with open(os.path.join(local_dir, safe_name), "wb") as fh:
+            fh.write(raw)
+        att = ReflectionAttachment(
+            task_type=task_type,
+            task_id=task_id,
+            role=role,
+            uploader_id=user.id,
+            file_name=safe_name,
+            content_type=f.mimetype or "application/octet-stream",
+            size=len(raw),
+            storage="local",
+            local_path=safe_name,
+        )
+        db.session.add(att)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": "Attachment uploaded",
+            "attachment": {
+                "id": att.id,
+                "file_name": att.file_name,
+                "size": att.size,
+                "is_audio": (att.content_type or "").startswith("audio/"),
+                "url": f"/reflection_attachment/{att.id}/file",
+                "created_at": att.created_at.isoformat() if att.created_at else None,
+            }
+        })
+
+    @api_bp.route("/reflection_attachments/<int:attachment_id>", methods=["DELETE"])
+    def api_delete_reflection_attachment(attachment_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not ReflectionAttachment:
+            return jsonify({"success": False, "message": "Unavailable"}), 404
+        att = db.session.get(ReflectionAttachment, attachment_id)
+        if not att:
+            return jsonify({"success": False, "message": "Attachment not found"}), 404
+        if att.uploader_id != user.id and str(user.user_type) != "0":
+            return jsonify({"success": False, "message": "Permission denied"}), 403
+        if att.local_path:
+            try:
+                os.remove(os.path.join(app.instance_path, "reflection_uploads", att.local_path))
+            except OSError:
+                pass
+        db.session.delete(att)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Attachment deleted"})
+
+    @api_bp.route("/reflection_attachments/audio", methods=["POST"])
+    def api_upload_voice_feedback_audio():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not ReflectionAttachment:
+            return jsonify({"success": False, "message": "Attachment storage unavailable"}), 500
+        task_type = (request.form.get("task_type") or "").strip()
+        task_id_raw = request.form.get("task_id") or ""
+        form_type = (request.form.get("form_type") or "feedback").strip()
+        audio_file = request.files.get("audio") or request.files.get("file")
+        if task_type not in ("master", "personal") or not str(task_id_raw).isdigit():
+            return jsonify({"success": False, "message": "Invalid task"}), 400
+        if not audio_file:
+            return jsonify({"success": False, "message": "No audio file received"}), 400
+        raw = audio_file.read(25 * 1024 * 1024 + 1)
+        if not raw:
+            return jsonify({"success": False, "message": "Recording is empty"}), 400
+        if len(raw) > 25 * 1024 * 1024:
+            return jsonify({"success": False, "message": "Recording too large (25 MB max)"}), 400
+        task_id = int(task_id_raw)
+        role_map = {"1": "mentor", "2": "mentee", "3": "institution", "0": "admin"}
+        role = role_map.get(str(user.user_type), "mentee")
+        ctype = audio_file.mimetype or "audio/mp4"
+        ext = (audio_file.filename.rsplit(".", 1)[-1].lower() if audio_file.filename and "." in audio_file.filename else "m4a")
+        compressed = False
+        try:
+            import audio_compress
+            if audio_compress.sniff_audio(raw):
+                raw, ctype, ext, compressed = audio_compress.compress_voice(raw)
+        except Exception as comp_err:
+            logger.warning("Voice compression skipped: %s", comp_err)
+        file_name = f"{role}_{form_type}_{task_type}{task_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.{ext}"
+        storage_mode = "local"
+        drive_id = None
+        try:
+            import storage_service
+            folder = f"profiles/{role}/{user.id}/feedback_audio"
+            drive_id = storage_service.upload_bytes_to_drive(raw, file_name, ctype, folder)
+            if drive_id:
+                storage_mode = "drive"
+        except Exception as drv_err:
+            logger.warning("Drive upload skipped for voice feedback: %s", drv_err)
+        local_name = None
+        if storage_mode == "local":
+            local_dir = os.path.join(app.instance_path, "reflection_uploads")
+            os.makedirs(local_dir, exist_ok=True)
+            local_name = file_name
+            with open(os.path.join(local_dir, file_name), "wb") as fh:
+                fh.write(raw)
+        att = ReflectionAttachment(
+            task_type=task_type,
+            task_id=task_id,
+            role=role,
+            uploader_id=user.id,
+            file_name=file_name,
+            content_type=ctype,
+            size=len(raw),
+            storage=storage_mode,
+            drive_id=drive_id,
+            local_path=local_name,
+        )
+        db.session.add(att)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "compressed": compressed,
+            "stored_in": storage_mode,
+            "attachment": {
+                "id": att.id,
+                "task_type": att.task_type,
+                "task_id": att.task_id,
+                "role": att.role,
+                "uploader": user.name or "",
+                "file_name": att.file_name,
+                "content_type": att.content_type,
+                "size": att.size,
+                "is_image": False,
+                "is_audio": True,
+                "can_delete": True,
+                "url": f"/api/reflection_attachments/{att.id}/file",
+                "created_at": att.created_at.isoformat() if att.created_at else None,
+            },
+        })
+
+    @api_bp.route("/reflection_attachments/<int:attachment_id>/file", methods=["GET"])
+    def api_get_reflection_attachment_file(attachment_id):
+        from flask import send_file, Response
+        if not ReflectionAttachment:
+            return jsonify({"success": False, "message": "Unavailable"}), 404
+        att = db.session.get(ReflectionAttachment, attachment_id)
+        if not att:
+            return jsonify({"success": False, "message": "Attachment not found"}), 404
+        if att.storage == "drive" and att.drive_id:
+            try:
+                import storage_service
+                data = storage_service.download_drive_file_bytes(att.drive_id)
+                if data is not None:
+                    return Response(data, mimetype=att.content_type or "application/octet-stream")
+            except Exception as exc:
+                logger.warning("Drive stream fallback failed for attachment %s: %s", attachment_id, exc)
+        if att.local_path:
+            full_path = os.path.join(app.instance_path, "reflection_uploads", att.local_path)
+            if os.path.exists(full_path):
+                return send_file(full_path, mimetype=att.content_type or "application/octet-stream", download_name=att.file_name)
+        return jsonify({"success": False, "message": "File bytes not found"}), 404
+
+    @api_bp.route("/mentee/sourcing_requests", methods=["GET", "POST"])
+    def api_mentee_sourcing_requests():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not MentorSourcingRequest:
+            return jsonify({"success": True, "requests": []})
+        if request.method == "GET":
+            rows = MentorSourcingRequest.query.filter_by(mentee_id=user.id).order_by(MentorSourcingRequest.created_at.desc()).all()
+            return jsonify({
+                "success": True,
+                "requests": [{
+                    "id": r.id,
+                    "target_role": r.target_role or "",
+                    "target_industry": r.target_industry or "",
+                    "skills_needed": r.skills_needed or "",
+                    "preferred_experience": r.preferred_experience or "",
+                    "linkedin_profile": r.linkedin_profile or "",
+                    "message": r.message or "",
+                    "status": r.status or "pending",
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                } for r in rows]
+            })
+        data = request.get_json(silent=True) or {}
+        message = (data.get("message") or "").strip()
+        if not message:
+            return jsonify({"success": False, "message": "Message is required"}), 400
+        req_row = MentorSourcingRequest(
+            mentee_id=user.id,
+            name=user.name,
+            email=user.email,
+            target_role=(data.get("target_role") or "").strip() or None,
+            target_industry=(data.get("target_industry") or "").strip() or None,
+            skills_needed=(data.get("skills_needed") or "").strip() or None,
+            preferred_experience=(data.get("preferred_experience") or "").strip() or None,
+            linkedin_profile=(data.get("linkedin_profile") or "").strip() or None,
+            message=message,
+            status="pending",
+        )
+        db.session.add(req_row)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": "Sourcing request submitted",
+            "request": {"id": req_row.id, "status": req_row.status, "target_role": req_row.target_role},
+        })
+
+    @api_bp.route("/mentee/scholarly_requests", methods=["GET", "POST"])
+    def api_mentee_scholarly_requests():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not ScholarlyApplication:
+            return jsonify({"success": True, "requests": []})
+        if request.method == "GET":
+            rows = ScholarlyApplication.query.filter_by(mentee_id=user.id).order_by(ScholarlyApplication.created_at.desc()).all()
+            return jsonify({
+                "success": True,
+                "requests": [{
+                    "id": r.id,
+                    "reason": r.reason or "",
+                    "status": r.status or "pending",
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                    "reviewed_at": r.reviewed_at.isoformat() if getattr(r, "reviewed_at", None) else None,
+                } for r in rows]
+            })
+        data = request.get_json(silent=True) or {}
+        reason = (data.get("reason") or "").strip()
+        if not reason:
+            return jsonify({"success": False, "message": "Reason is required"}), 400
+        app_row = ScholarlyApplication(mentee_id=user.id, reason=reason, status="pending")
+        db.session.add(app_row)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": "Scholarly request submitted",
+            "request": {"id": app_row.id, "status": app_row.status},
+        })
+
+    @api_bp.route("/mentee/premium_requests", methods=["GET", "POST"])
+    def api_mentee_premium_requests():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not PremiumApplication:
+            return jsonify({"success": True, "requests": []})
+        if request.method == "GET":
+            rows = PremiumApplication.query.filter_by(mentor_id=user.id).order_by(PremiumApplication.created_at.desc()).all()
+            return jsonify({
+                "success": True,
+                "requests": [{
+                    "id": r.id,
+                    "reason": r.reason or "",
+                    "years_experience": r.years_experience,
+                    "status": r.status or "pending",
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                } for r in rows]
+            })
+        data = request.get_json(silent=True) or {}
+        reason = (data.get("reason") or "").strip()
+        if not reason:
+            return jsonify({"success": False, "message": "Reason is required"}), 400
+        yrs = None
+        if data.get("years_experience"):
+            try:
+                yrs = int(data["years_experience"])
+            except (ValueError, TypeError):
+                yrs = None
+        app_row = PremiumApplication(mentor_id=user.id, reason=reason, years_experience=yrs, status="pending")
+        db.session.add(app_row)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": "Premium request submitted",
+            "request": {"id": app_row.id, "status": app_row.status},
+        })
+
+    @api_bp.route("/mentor/coupons/ledger", methods=["GET"])
+    def api_mentor_coupons_ledger():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if holder_coupon_ledger_fn and holder_ledger_period_fn:
+            key, start, end, err = holder_ledger_period_fn(request.args)
+            if err:
+                return jsonify({"success": False, "message": err}), 400
+            data = holder_coupon_ledger_fn(user, start, end) or {}
+            data["success"] = True
+            data["period"] = key
+            return jsonify(data)
+        return jsonify({"success": True, "period": request.args.get("period", "month"), "entries": []})
+
+    @api_bp.route("/mentor/coupons/<int:coupon_id>/status", methods=["POST"])
+    def api_mentor_coupon_status(coupon_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if not MentorCoupon:
+            return jsonify({"success": False, "message": "Coupon model unavailable"}), 500
+        coupon = db.session.get(MentorCoupon, coupon_id)
+        if not coupon:
+            return jsonify({"success": False, "message": "Coupon not found"}), 404
+        if coupon.mentor_id != user.id and getattr(coupon, "issued_by_user_id", None) != user.id and str(user.user_type) != "0":
+            return jsonify({"success": False, "message": "Permission denied"}), 403
+        action = ((request.get_json(silent=True) or {}).get("action") or "").strip().lower()
+        if action == "revoke":
+            coupon.status = "revoked"
+        elif action in ("reinstate", "reset", "active"):
+            coupon.status = "active"
+        else:
+            return jsonify({"success": False, "message": "Invalid action"}), 400
+        db.session.commit()
+        return jsonify({"success": True, "message": f"Coupon status updated to {coupon.status}", "coupon": {"id": coupon.id, "status": coupon.status}})
+
+    @api_bp.route("/admin/create_account", methods=["POST"])
+    def api_admin_create_account():
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        data = request.get_json(silent=True) or {}
+        name = (data.get("name") or "").strip()
+        email = (data.get("email") or "").strip().lower()
+        password = data.get("password") or ""
+        utype = str(data.get("user_type") or "2")
+        if not name or not email or not password:
+            return jsonify({"success": False, "message": "Name, email, and password are required"}), 400
+        if User.query.filter_by(email=email).first():
+            return jsonify({"success": False, "message": "An account with this email already exists"}), 409
+        hashed = generate_password_hash(password, method="pbkdf2:sha256", salt_length=8)
+        new_user = User(name=name, email=email, password=hashed, user_type=utype)
+        if data.get("institution"):
+            new_user.institution = str(data["institution"]).strip()
+        db.session.add(new_user)
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": "Account created successfully",
+            "user": {"id": new_user.id, "name": new_user.name, "email": new_user.email, "user_type": new_user.user_type},
+        })
+
+    @api_bp.route("/admin/users/<int:user_id>/reset_password", methods=["POST"])
+    def api_admin_reset_user_password(user_id):
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        target = db.session.get(User, user_id)
+        if not target:
+            return jsonify({"success": False, "message": "User not found"}), 404
+        data = request.get_json(silent=True) or {}
+        import secrets
+        new_pwd = (data.get("new_password") or "").strip() or secrets.token_urlsafe(8)
+        target.password = generate_password_hash(new_pwd, method="pbkdf2:sha256", salt_length=8)
+        db.session.commit()
+        return jsonify({"success": True, "message": f"Password reset for {target.email}", "temp_password": new_pwd})
+
+    @api_bp.route("/mentor_skills_percentile/<int:mentor_id>", methods=["GET"])
+    def api_mobile_mentor_skills_percentile(mentor_id):
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        if compute_skills_percentile_fn:
+            res = compute_skills_percentile_fn(mentor_id, "1")
+            if isinstance(res, dict):
+                return jsonify({"success": True, **res})
+            return jsonify({"success": True, "percentile": res})
+        return jsonify({"success": True, "percentile": 0})
+
+    @api_bp.route("/admin/set_supervisor_rating", methods=["POST"])
+    def api_admin_set_supervisor_rating():
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        data = request.get_json(silent=True) or {}
+        mentor_user_id = data.get("mentor_user_id")
+        try:
+            rating = max(1.0, min(5.0, float(data.get("rating", 0))))
+        except (ValueError, TypeError):
+            return jsonify({"success": False, "message": "Rating must be between 1 and 5"}), 400
+        mp = MentorProfile.query.filter_by(user_id=int(mentor_user_id)).first() if mentor_user_id and MentorProfile else None
+        if not mp:
+            return jsonify({"success": False, "message": "Mentor profile not found"}), 404
+        mp.supervisor_rating = rating
+        db.session.commit()
+        return jsonify({"success": True, "message": "Supervisor rating updated", "supervisor_rating": rating})
+
+    @api_bp.route("/export/institution_data", methods=["GET"])
+    def api_export_institution_data():
+        import csv, io
+        user = get_current_user_from_req(User)
+        if not user or str(user.user_type) not in ("0", "3"):
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["User ID", "Name", "Email", "Role", "Institution"])
+        q = User.query
+        if str(user.user_type) == "3" and user.institution:
+            q = q.filter(func.lower(User.institution) == user.institution.lower())
+        for u in q.all():
+            w.writerow([u.id, u.name or "", u.email or "", u.user_type or "", u.institution or ""])
+        return buf.getvalue(), 200, {"Content-Type": "text/csv; charset=utf-8", "Content-Disposition": "attachment; filename=institution_data.csv"}
+
+    @api_bp.route("/export/mentee_work", methods=["GET"])
+    def api_export_mentee_work():
+        import csv, io
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Task ID", "Type", "Title", "Status", "Due Date"])
+        if PersonalTask:
+            q = PersonalTask.query
+            if str(user.user_type) == "2":
+                q = q.filter_by(mentee_id=user.id)
+            elif str(user.user_type) == "1":
+                q = q.filter_by(mentor_id=user.id)
+            for t in q.all():
+                w.writerow([t.id, "personal", t.title or "", getattr(t, "status", "") or "", str(getattr(t, "due_date", "") or "")])
+        return buf.getvalue(), 200, {"Content-Type": "text/csv; charset=utf-8", "Content-Disposition": "attachment; filename=mentee_work.csv"}
+
+    @api_bp.route("/admin/coupon_ledger/export", methods=["GET"])
+    def api_admin_coupon_ledger_export():
+        import csv, io
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Code", "Title", "Status", "Goods Total", "Currency", "Discount", "Refunded", "Used At"])
+        if MentorCoupon:
+            for c in MentorCoupon.query.order_by(MentorCoupon.created_at.desc()).all():
+                w.writerow([c.code, c.title or "", c.status or "", c.goods_total or 0, c.goods_currency or "", c.discount_amount or 0, bool(c.refunded), str(c.used_at or "")])
+        return buf.getvalue(), 200, {"Content-Type": "text/csv; charset=utf-8", "Content-Disposition": "attachment; filename=coupon_ledger.csv"}
+
+    @api_bp.route("/notifications/register_device", methods=["POST"])
+    def api_register_device_token():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        data = request.get_json(silent=True) or {}
+        token = (data.get("token") or "").strip()
+        platform = (data.get("platform") or "android").strip().lower()
+        if not token:
+            return jsonify({"success": False, "message": "Device token required"}), 400
+        logger.info("Registered device token for user_id=%s platform=%s", user.id, platform)
+        return jsonify({"success": True, "message": "Device registered", "platform": platform})
+
+    # ==========================================
+    # PHASE 4: FEEDBACK REPORTS, POSTER, PASSWORD, USER REMINDERS
+    # ==========================================
+    _FB_KINDS = ("bug", "idea", "praise", "other")
+    _FB_STATUSES = ("new", "in_progress", "resolved")
+    _FB_ROLE_LABELS = {"0": "Admin", "1": "Mentor", "2": "Mentee", "3": "Institution", "4": "Partner"}
+
+    def _serialize_feedback_report(rep):
+        return {
+            "id": rep.id,
+            "kind": rep.kind or "bug",
+            "message": rep.message or "",
+            "status": rep.status or "new",
+            "admin_note": rep.admin_note or "",
+            "user_id": rep.user_id,
+            "user_name": rep.user_name or "",
+            "user_email": rep.user_email or "",
+            "user_role": rep.user_role or "Visitor",
+            "contact_email": rep.contact_email or "",
+            "page_url": rep.page_url or "",
+            "has_audio": bool(rep.audio_storage),
+            "audio_url": f"/api/admin/feedback_reports/{rep.id}/audio" if rep.audio_storage else None,
+            "audio_name": rep.audio_name or "",
+            "created_at": rep.created_at.isoformat() if rep.created_at else None,
+            "updated_at": rep.updated_at.isoformat() if rep.updated_at else None,
+        }
+
+    @api_bp.route("/feedback_report", methods=["POST"])
+    def api_submit_feedback_report():
+        if not FeedbackReport:
+            return jsonify({"success": False, "message": "Feedback reports unavailable"}), 503
+        user = get_current_user_from_req(User)
+        if request.is_json:
+            payload = request.get_json(silent=True) or {}
+            kind = (payload.get("kind") or "bug").strip().lower()
+            message = (payload.get("message") or "").strip()[:4000]
+            contact = (payload.get("contact_email") or "").strip()[:255]
+            page_url = (payload.get("page_url") or "mobile_app")[:500]
+            raw_audio = b""
+        else:
+            kind = (request.form.get("kind") or "bug").strip().lower()
+            message = (request.form.get("message") or "").strip()[:4000]
+            contact = (request.form.get("contact_email") or "").strip()[:255]
+            page_url = (request.form.get("page_url") or "mobile_app")[:500]
+            audio = request.files.get("audio")
+            raw_audio = audio.read(25 * 1024 * 1024 + 1) if audio else b""
+        kind = kind if kind in _FB_KINDS else "other"
+        if not message and not raw_audio:
+            return jsonify({"success": False, "message": "Please write a message or record a voice note."}), 400
+        if len(raw_audio) > 25 * 1024 * 1024:
+            return jsonify({"success": False, "message": "Audio exceeds 25 MB limit."}), 400
+        rep = FeedbackReport(
+            kind=kind,
+            message=message or None,
+            user_id=user.id if user else None,
+            user_name=user.name if user else None,
+            user_email=user.email if user else None,
+            user_role=_FB_ROLE_LABELS.get(str(user.user_type), "Visitor") if user else "Visitor",
+            contact_email=contact or None,
+            page_url=page_url or "mobile_app",
+            user_agent=(request.headers.get("User-Agent") or "MentorConnectMobile")[:400],
+        )
+        db.session.add(rep)
+        try:
+            db.session.flush()
+            if raw_audio:
+                ctype = "audio/mp4"
+                ext = "m4a"
+                try:
+                    import audio_compress
+                    if audio_compress.sniff_audio(raw_audio):
+                        raw_audio, ctype, ext, _ = audio_compress.compress_voice(raw_audio)
+                except Exception as ce:
+                    logger.warning("Feedback audio compression skipped: %s", ce)
+                name = f"report{rep.id}_{kind}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.{ext}"
+                rep.audio_name, rep.audio_type, rep.audio_size = name, ctype, len(raw_audio)
+                drive_id = None
+                try:
+                    drive_id = storage_service.upload_bytes_to_drive(raw_audio, name, ctype, "feedback_reports")
+                except Exception as de:
+                    logger.warning("Feedback Drive upload skipped: %s", de)
+                if drive_id:
+                    rep.audio_storage, rep.audio_drive_id = "drive", drive_id
+                else:
+                    folder = os.path.join(app.instance_path, "feedback_audio")
+                    os.makedirs(folder, exist_ok=True)
+                    with open(os.path.join(folder, name), "wb") as fh:
+                        fh.write(raw_audio)
+                    rep.audio_storage, rep.audio_local_path = "local", name
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.error("api_submit_feedback_report error: %s", exc)
+            return jsonify({"success": False, "message": "Could not save report."}), 500
+        return jsonify({"success": True, "id": rep.id, "message": "Thank you! Your report reached the team."})
+
+    @api_bp.route("/feedback_report/transcribe", methods=["POST"])
+    def api_feedback_report_transcribe():
+        audio = request.files.get("audio")
+        raw = audio.read(10 * 1024 * 1024 + 1) if audio else b""
+        if not raw or len(raw) > 10 * 1024 * 1024:
+            return jsonify({"success": False, "message": "No usable recording."}), 400
+        mimetype = (audio.mimetype or "audio/mp4").split(";")[0]
+        ext = (audio.filename.rsplit(".", 1)[-1].lower() if audio.filename and "." in audio.filename else "m4a")
+        try:
+            import ai_feedback_service
+            if not ai_feedback_service.is_ai_configured():
+                return jsonify({"success": False, "message": "Voice-to-text unavailable right now."}), 503
+            text = ai_feedback_service.transcribe_audio_cloud(raw, f"recording.{ext}", mimetype)
+            return jsonify({"success": bool(text), "transcript": text or ""})
+        except Exception as exc:
+            logger.warning("api_feedback_report_transcribe error: %s", exc)
+            return jsonify({"success": False, "message": "Could not transcribe audio."}), 502
+
+    @api_bp.route("/admin/feedback_reports", methods=["GET"])
+    def api_admin_feedback_reports():
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        if not FeedbackReport:
+            return jsonify({"success": True, "reports": [], "counts": {}})
+        kind = (request.args.get("kind") or "").strip().lower()
+        status = (request.args.get("status") or "").strip().lower()
+        q = (request.args.get("q") or "").strip()
+        query = FeedbackReport.query
+        if kind in _FB_KINDS:
+            query = query.filter(FeedbackReport.kind == kind)
+        if status in _FB_STATUSES:
+            query = query.filter(FeedbackReport.status == status)
+        if q:
+            like = f"%{q}%"
+            query = query.filter(or_(
+                FeedbackReport.message.ilike(like),
+                FeedbackReport.user_name.ilike(like),
+                FeedbackReport.user_email.ilike(like),
+                FeedbackReport.contact_email.ilike(like),
+            ))
+        rows = query.order_by(FeedbackReport.created_at.desc()).limit(200).all()
+        counts = {k: FeedbackReport.query.filter_by(status=k).count() for k in _FB_STATUSES}
+        return jsonify({
+            "success": True,
+            "reports": [_serialize_feedback_report(r) for r in rows],
+            "counts": counts,
+        })
+
+    @api_bp.route("/admin/feedback_reports/<int:report_id>/update", methods=["POST"])
+    def api_admin_feedback_report_update(report_id):
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        if not FeedbackReport:
+            return jsonify({"success": False, "message": "Unavailable"}), 404
+        rep = db.session.get(FeedbackReport, report_id)
+        if not rep:
+            return jsonify({"success": False, "message": "Report not found"}), 404
+        data = request.get_json(silent=True) or request.form or {}
+        if data.get("status") in _FB_STATUSES:
+            rep.status = data["status"]
+        if "admin_note" in data:
+            rep.admin_note = (data.get("admin_note") or "").strip()[:2000] or None
+        rep.updated_at = datetime.utcnow()
+        db.session.commit()
+        return jsonify({"success": True, "report": _serialize_feedback_report(rep)})
+
+    @api_bp.route("/admin/feedback_reports/<int:report_id>/delete", methods=["POST", "DELETE"])
+    def api_admin_feedback_report_delete(report_id):
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        if not FeedbackReport:
+            return jsonify({"success": False, "message": "Unavailable"}), 404
+        rep = db.session.get(FeedbackReport, report_id)
+        if not rep:
+            return jsonify({"success": False, "message": "Report not found"}), 404
+        if rep.audio_storage == "drive" and rep.audio_drive_id:
+            try:
+                storage_service.delete_drive_file_by_id(rep.audio_drive_id)
+            except Exception:
+                pass
+        if rep.audio_local_path:
+            fpath = os.path.join(app.instance_path, "feedback_audio", os.path.basename(rep.audio_local_path))
+            if os.path.isfile(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+        db.session.delete(rep)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Report deleted"})
+
+    @api_bp.route("/admin/feedback_reports/<int:report_id>/audio", methods=["GET"])
+    def api_admin_feedback_report_audio(report_id):
+        from flask import Response
+        admin = get_current_user_from_req(User)
+        if not admin or str(admin.user_type) != "0":
+            return jsonify({"success": False, "message": "Administrator privileges required"}), 403
+        if not FeedbackReport:
+            return jsonify({"success": False, "message": "Unavailable"}), 404
+        rep = db.session.get(FeedbackReport, report_id)
+        if not rep or not rep.audio_storage:
+            return jsonify({"success": False, "message": "Audio not found"}), 404
+        if rep.audio_storage == "drive" and rep.audio_drive_id:
+            try:
+                data = storage_service.download_drive_file_bytes(rep.audio_drive_id)
+                if data is not None:
+                    return Response(data, mimetype=rep.audio_type or "audio/mp4")
+            except Exception as exc:
+                logger.warning("Drive audio fetch failed for report %s: %s", report_id, exc)
+        if rep.audio_local_path:
+            fpath = os.path.join(app.instance_path, "feedback_audio", os.path.basename(rep.audio_local_path))
+            if os.path.isfile(fpath):
+                return send_file(fpath, mimetype=rep.audio_type or "audio/mp4", download_name=rep.audio_name or "report.m4a")
+        return jsonify({"success": False, "message": "Audio file missing"}), 404
+
+    @api_bp.route("/seller/poster_data", methods=["GET"])
+    def api_seller_poster_data():
+        import base64
+        user = get_current_user_from_req(User)
+        if not user or str(user.user_type) not in ("4", "0"):
+            return jsonify({"success": False, "message": "Partner privileges required"}), 403
+        profile = SellerProfile.query.filter_by(user_id=user.id).first() if SellerProfile else None
+        join_url = partner_join_url_fn(user.id) if callable(partner_join_url_fn) else f"https://mentorship.weslux.lu/join/{user.id}"
+        qr_b64 = ""
+        if callable(coupon_qr_png_fn):
+            try:
+                raw_qr = coupon_qr_png_fn(join_url)
+                if raw_qr:
+                    qr_b64 = base64.b64encode(raw_qr).decode("ascii")
+            except Exception as exc:
+                logger.warning("Poster QR generation failed: %s", exc)
+        prog_display = poster_program_url.split("://", 1)[-1].replace("www.", "", 1)
+        return jsonify({
+            "success": True,
+            "partner_id": user.id,
+            "join_url": join_url,
+            "discount": poster_discount,
+            "program_url": poster_program_url,
+            "program_display": prog_display,
+            "qr_base64": qr_b64,
+            "shop_name": getattr(profile, "shop_name", None) or user.name or "Partner Shop",
+            "representative_name": getattr(profile, "representative_name", None) or user.name or "",
+            "address": getattr(profile, "address", None) or "",
+            "city": getattr(profile, "city", None) or "",
+            "logo_url": format_pic_url(getattr(profile, "profile_picture", None)),
+        })
+
+    @api_bp.route("/auth/change_password", methods=["POST"])
+    def api_change_password():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        data = request.get_json(silent=True) or {}
+        current_pw = data.get("current_password") or ""
+        new_pw = data.get("new_password") or ""
+        confirm_pw = data.get("confirm_password") or ""
+        if not current_pw or not new_pw:
+            return jsonify({"success": False, "message": "Current and new passwords are required."}), 400
+        if not check_password_hash(user.password, current_pw):
+            return jsonify({"success": False, "message": "Current password is incorrect."}), 400
+        if len(new_pw) < 6:
+            return jsonify({"success": False, "message": "New password must be at least 6 characters."}), 400
+        if confirm_pw and new_pw != confirm_pw:
+            return jsonify({"success": False, "message": "New passwords do not match."}), 400
+        if check_password_hash(user.password, new_pw):
+            return jsonify({"success": False, "message": "New password must differ from current password."}), 400
+        user.password = generate_password_hash(new_pw, method="pbkdf2:sha256", salt_length=8)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Password changed successfully."})
+
+    @api_bp.route("/user/reminder_logs", methods=["GET"])
+    def api_user_reminder_logs():
+        user = get_current_user_from_req(User)
+        if not user:
+            return jsonify({"success": False, "message": "Unauthorized"}), 401
+        logs = []
+        if ProfileCompletionReminder:
+            rows = ProfileCompletionReminder.query.filter_by(user_id=user.id).order_by(ProfileCompletionReminder.sent_at.desc()).limit(100).all()
+            for r in rows:
+                logs.append({
+                    "id": r.id,
+                    "subject": getattr(r, "subject", None) or getattr(r, "reminder_type", None) or "Profile Completion Reminder",
+                    "body": getattr(r, "email_body", None) or getattr(r, "message", None) or "",
+                    "status": getattr(r, "status", None) or "sent",
+                    "sent_at": r.sent_at.isoformat() if getattr(r, "sent_at", None) else None,
+                    "completion_percentage": getattr(r, "completion_percentage", None),
+                })
+        comp = {}
+        if callable(compute_profile_completeness):
+            try:
+                pct = compute_profile_completeness(user.id, str(user.user_type))
+                comp = pct if isinstance(pct, dict) else {"percentage": pct}
+            except Exception:
+                comp = {}
+        return jsonify({
+            "success": True,
+            "reminders": logs,
+            "completion_percentage": comp.get("percentage", 0) if isinstance(comp, dict) else 0,
+        })
 
     @api_bp.errorhandler(Exception)
     def handle_api_exception(e):
