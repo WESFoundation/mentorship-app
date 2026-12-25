@@ -24443,8 +24443,17 @@ def seller_poster():
     pic = profile.profile_picture or ""
     logo_url = (pic if pic.startswith("http")
                 else url_for("static", filename="uploads/" + pic)) if pic else ""
+    # Photos of students being mentored: any images dropped into static/img/poster/ (first 3, by name).
+    photo_dir = os.path.join(app.static_folder, "img", "poster")
+    try:
+        photo_names = sorted(f for f in os.listdir(photo_dir)
+                             if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp")))[:3]
+    except OSError:
+        photo_names = []
+    student_photos = [url_for("static", filename="img/poster/" + f) for f in photo_names]
     return render_template(
         "seller/seller_poster.html",
+        student_photos=student_photos,
         show_sidebar=True,
         seller=seller,
         profile=profile,
